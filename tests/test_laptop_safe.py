@@ -1,0 +1,312 @@
+"""Laptop-safe automated tests: FFmpeg strip proof, metrics, crop worker, API, UI.
+
+Run:
+  .venv\\Scripts\\python.exe -m pytest tests\\test_laptop_safe.py -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend import config, media_utils, metrics, pipeline  # noqa: E402
+
+SAMPLE_WITH_AUDIO = ROOT / "samples" / "sample_demo_a.mp4"
+SAMPLE_SILENT = ROOT / "samples" / "sample_demo_c_silent.mp4"
+
+
+@pytest.fixture(scope="module")
+def tmp_video_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("vallr_tests")
+
+
+def test_samples_exist():
+    assert SAMPLE_WITH_AUDIO.is_file(), "sample clip missing"
+    assert SAMPLE_SILENT.is_file(), "silent sample clip missing"
+
+
+def test_ffmpeg_normalize_and_strict_audio_strip(tmp_video_dir):
+    out_dir = tmp_video_dir / "strip"
+    result = media_utils.normalize_and_strip(SAMPLE_WITH_AUDIO, out_dir, fps=25)
+    silent = Path(result["silent_path"])
+    assert silent.is_file()
+    assert result["audio_strip"]["enforced"] is True
+    assert result["audio_strip"]["audio_streams"] == 0
+    assert result["audio_strip"]["probe_stdout"] == ""
+
+    proof = media_utils.count_audio_streams_strict(silent)
+    assert proof["audio_streams"] == 0
+
+    meta = media_utils.probe(silent)
+    assert meta["audio_streams"] == 0
+    assert meta["fps"] == 25.0
+    assert meta["width"] % 2 == 0 and meta["height"] % 2 == 0
+
+    # audio extracted separately to 16k mono wav
+    audio = media_utils.extract_audio(SAMPLE_WITH_AUDIO, out_dir / "audio.wav")
+    assert audio["has_audio"] is True
+    with wave.open(audio["wav_path"], "rb") as w:
+        assert w.getframerate() == 16000
+        assert w.getnchannels() == 1
+
+
+def test_silent_input_has_no_audio(tmp_video_dir):
+    out_dir = tmp_video_dir / "silent"
+    result = media_utils.normalize_and_strip(SAMPLE_SILENT, out_dir, fps=25)
+    assert result["audio_strip"]["audio_streams"] == 0
+    assert result["input_meta"]["audio_streams"] == 0
+    audio = media_utils.extract_audio(SAMPLE_SILENT, out_dir / "audio.wav")
+    assert audio["has_audio"] is False
+
+
+def test_metrics_wer_cer_and_diffs():
+    assert metrics.word_error_rate("hello world", "hello world") == 0.0
+    assert metrics.word_error_rate("hello world", "hello word") == pytest.approx(0.5)
+    assert metrics.char_error_rate("abc", "abc") == 0.0
+    assert metrics.char_error_rate("abcd", "abce") == pytest.approx(0.25)
+
+    diff = metrics.word_diff("please open the door", "please open a door")
+    ops = [d["op"] for d in diff]
+    assert "replace" in ops
+    replaced = [d for d in diff if d["op"] == "replace"][0]
+    assert replaced["ref"] == "the" and replaced["hyp"] == "a"
+
+    ev = metrics.evaluate("hello world", "hello world", has_audio=True)
+    assert ev["match_status"] == "PERFECT MATCH"
+    assert ev["wer_pct"] == 0.0
+
+    ev2 = metrics.evaluate("hello world this is a test", "hello world this is test", has_audio=True)
+    assert ev2["match_status"] in ("HIGH ACCURACY", "PARTIAL MATCH")
+    assert ev2["wer_pct"] > 0
+
+    silent = metrics.evaluate("", "", has_audio=False)
+    assert silent["match_status"] == "SILENT INPUT"
+
+    changes = metrics.diff_changes("HELLO WORLD", "Hello world.")
+    assert isinstance(changes, list)
+
+
+def test_crop_worker_on_short_clip(tmp_video_dir):
+    out_dir = tmp_video_dir / "crop"
+    norm = media_utils.normalize_and_strip(SAMPLE_WITH_AUDIO, out_dir, fps=25)
+    crop_json = out_dir / "crop_result.json"
+    proc = subprocess.run(
+        [
+            str(config.MAIN_PYTHON),
+            str(config.WORKERS_DIR / "crop_worker.py"),
+            "--input",
+            norm["silent_path"],
+            "--out-dir",
+            str(out_dir),
+            "--output",
+            str(crop_json),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=config.worker_env("LAPTOP_CPU"),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert crop_json.is_file()
+    res = json.loads(crop_json.read_text(encoding="utf-8"))
+    assert res["status"] == "ok"
+    assert res["frames"] > 0
+    assert Path(res["mouth_roi_path"]).is_file()
+    assert Path(res["face_crop_path"]).is_file()
+    # MediaPipe should be used; fallback is allowed only if the library is missing
+    assert res["face_detector"] in ("mediapipe.face_mesh", "center_crop_fallback")
+    meta_mouth = media_utils.probe(res["mouth_roi_path"])
+    assert meta_mouth["fps"] == 25.0
+    assert meta_mouth["audio_streams"] == 0
+
+
+def test_llm_fallback_worker(tmp_video_dir):
+    out = tmp_video_dir / "llm_result.json"
+    proc = subprocess.run(
+        [
+            str(config.MAIN_PYTHON),
+            str(config.WORKERS_DIR / "llm_worker.py"),
+            "--phonemes",
+            "HH EH L OW",
+            "--sentence",
+            "hello i dont know a apple",
+            "--output",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=config.worker_env("LAPTOP_CPU"),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["status"] == "ok"
+    assert res["refined"]
+    assert res["backend"]
+
+
+def test_tts_worker_graceful_short_reference(tmp_video_dir):
+    """Runs in .venv_tts. With a sub-1s reference the worker must fall back or
+    return a structured status without crashing."""
+    if not config.TTS_PYTHON.is_file():
+        pytest.skip("TTS venv not present")
+    ref = tmp_video_dir / "short_ref.wav"
+    media_utils.generate_tone_wav(ref, duration=0.4, freq=300.0)
+    out_wav = tmp_video_dir / "recreated.wav"
+    res_json = tmp_video_dir / "tts_result.json"
+    # Use empty text so this stays fast and never loads model weights
+    proc = subprocess.run(
+        [
+            str(config.TTS_PYTHON),
+            str(config.WORKERS_DIR / "tts_worker.py"),
+            "--text",
+            "",
+            "--output",
+            str(out_wav),
+            "--result",
+            str(res_json),
+            "--voice-source",
+            "clone_input",
+            "--ref-audio",
+            str(ref),
+            "--mode",
+            "LAPTOP_CPU",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=config.worker_env("LAPTOP_CPU"),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    res = json.loads(res_json.read_text(encoding="utf-8"))
+    assert res["status"] in ("skipped", "ok", "tts_unavailable", "tts_error")
+
+
+def test_fastapi_health_frontend_and_fixture():
+    os.environ["VALLR_ENABLE_FIXTURE"] = "true"
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    client = TestClient(app)
+
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    health = r.json()
+    assert health["status"] == "ok"
+    assert "hardware" in health and "assets" in health
+    assert health["assets"]["ffmpeg"]["version"]
+    assert "llm_backends" in health
+
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "VALLR" in r.text
+    assert "MOUTH ROI" in r.text
+
+    r = client.get("/app.js")
+    assert r.status_code == 200
+    r = client.get("/styles.css")
+    assert r.status_code == 200
+
+    r = client.get("/api/samples")
+    assert r.status_code == 200
+    samples = r.json()["samples"]
+    assert len(samples) >= 2
+
+    # Isolated fixture route for UI layout tests
+    r = client.post("/api/test/fixture-job?voice_source=clone_input&hw_mode=LAPTOP_CPU")
+    assert r.status_code == 200
+    body = r.json()
+    assert body.get("fixture") is True
+    job_id = body["job_id"]
+    r = client.get(f"/api/jobs/{job_id}")
+    assert r.status_code == 200
+    job = r.json()
+    assert job["fixture"] is True
+    assert job["blocks"]["block3"]["sentence"]
+    assert job["audio_strip"]["enforced"] is True
+    assert job["fixture_label"].startswith("TEST FIXTURE")
+    # public job must not leak absolute local machine paths
+    blob = json.dumps(job)
+    assert "C:\\\\Users" not in blob and "C:/Users" not in blob
+
+    # history contains the fixture job
+    r = client.get("/api/history")
+    assert r.status_code == 200
+    assert any(item["id"] == job_id for item in r.json()["history"])
+
+    # missing job returns 404 (not 500)
+    r = client.get("/api/jobs/does_not_exist")
+    assert r.status_code == 404
+
+
+def test_api_process_missing_weights_structured():
+    """Submit a real job on the silent sample clip and verify structured
+    missing-asset responses without crashing. TTS is skipped when the test env
+    sets VALLR_SKIP_TTS=1."""
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    prev_mode = os.environ.get("VALLR_HW_MODE")
+    prev_skip = os.environ.get("VALLR_SKIP_TTS")
+    prev_weights = os.environ.get("VALLR_VALLR_WEIGHTS")
+    os.environ["VALLR_HW_MODE"] = "LAPTOP_CPU"
+    os.environ["VALLR_SKIP_TTS"] = "1"
+    # Force the missing-weights path so this laptop-safe test never runs heavy inference
+    os.environ["VALLR_VALLR_WEIGHTS"] = str(ROOT / "weights" / "vallr" / "__missing_for_test__.pth")
+    try:
+        client = TestClient(app)
+        r = client.post(
+            "/api/process",
+            data={"sample_id": "sample_demo_c_silent", "voice_source": "default", "hw_mode": "LAPTOP_CPU"},
+        )
+        assert r.status_code == 200, r.text
+        job_id = r.json()["job_id"]
+        deadline = time.time() + 180
+        job = None
+        while time.time() < deadline:
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            job = jr.json()
+            if job["status"] in ("completed", "partial", "error"):
+                break
+            time.sleep(0.5)
+        assert job is not None
+        assert job["status"] in ("completed", "partial"), f"unexpected status: {job.get('status')} {job.get('notes')}"
+        # audio-strip proof always enforced on real jobs
+        assert job["audio_strip"]["enforced"] is True
+        assert job["audio_strip"]["audio_streams"] == 0
+        # silent clip -> silent evaluation
+        assert job["evaluation"]["match_status"] == "SILENT INPUT"
+        # crop stage should succeed even on synthetic clip
+        assert job["stages"]["crop"]["status"] == "done"
+        # VALLR without weights must report structured weights_missing
+        assert job["stages"]["vallr_stage1"]["status"] == "weights_missing"
+        assert job["stages"]["vallr_stage1"]["expected_path"] == "weights/vallr/vallr_pretrained.pth"
+        assert "manual_hint" in job["stages"]["vallr_stage1"]
+        # public job does not leak machine-specific absolute paths
+        blob = json.dumps(job)
+        assert "C:\\\\Users" not in blob and "C:/Users" not in blob
+    finally:
+        if prev_mode is None:
+            os.environ.pop("VALLR_HW_MODE", None)
+        else:
+            os.environ["VALLR_HW_MODE"] = prev_mode
+        if prev_skip is None:
+            os.environ.pop("VALLR_SKIP_TTS", None)
+        else:
+            os.environ["VALLR_SKIP_TTS"] = prev_skip
+        if prev_weights is None:
+            os.environ.pop("VALLR_VALLR_WEIGHTS", None)
+        else:
+            os.environ["VALLR_VALLR_WEIGHTS"] = prev_weights
