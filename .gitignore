@@ -25,7 +25,6 @@ external/VALLR/
 
 # tooling / caches
 .pytest_cache/
-.commandcode/
 
 # OS / editor noise
 .DS_Store
