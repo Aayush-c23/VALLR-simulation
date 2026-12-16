@@ -1,0 +1,34 @@
+# environments
+.venv/
+.venv_tts/
+__pycache__/
+*.pyc
+
+# local config / secrets
+.env
+.env.local
+
+# runtime artifacts
+temp/
+logs/
+*.log
+
+# model weights (downloaded separately)
+weights/**/*.pth
+weights/**/*.pt
+weights/**/*.safetensors
+weights/**/*.bin
+weights/stage2_llm/
+
+# third-party VALLR repo is cloned by setup (see README_SETUP.md)
+external/VALLR/
+
+# tooling / caches
+.pytest_cache/
+.commandcode/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
