@@ -3,6 +3,14 @@
 Run with a system Python that has playwright installed:
   1) start server:  .venv\\Scripts\\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
   2) run check:     python tests\\ui_check.py
+
+Captures:
+  temp/ui_preview_empty.png
+  temp/ui_preview_populated.png
+  temp/ui_preview_empty_mobile.png
+  temp/ui_preview_populated_mobile.png
+  temp/ui_preview_populated_history.png
+  temp/desktop_live_job.png
 """
 from __future__ import annotations
 
@@ -12,15 +20,31 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "temp" / "ui_shots"
+OUT = ROOT / "temp"
 OUT.mkdir(parents=True, exist_ok=True)
 BASE = os.getenv("VALLR_UI_BASE", "http://127.0.0.1:8000")
+
 
 try:
     from playwright.sync_api import sync_playwright
 except Exception as exc:  # pragma: no cover
     print(f"SKIP: playwright not installed ({exc})")
     sys.exit(0)
+
+
+def check_overflow(page, label: str) -> None:
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    print(f"{label}_OVERFLOW_PX", overflow)
+    assert overflow <= 2, f"horizontal overflow at {label}: {overflow}px"
+
+
+def wait_health(page) -> None:
+    """Wait until initial /api/health has resolved (CUDA label stops saying checking…)."""
+    page.wait_for_function(
+        "document.querySelector('#cuda-note') && "
+        "!document.querySelector('#cuda-note').textContent.includes('checking')",
+        timeout=30000,
+    )
 
 
 def main() -> int:
@@ -55,20 +79,55 @@ def main() -> int:
         page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
         page.on("requestfailed", lambda req: errors.append(f"requestfailed: {req.url} {req.failure}"))
 
-        # ---- Initial load ----
+        # ---------------- Empty state (desktop 1440x900) ----------------
         page.goto(BASE + "/", wait_until="domcontentloaded")
-        page.wait_for_function("document.querySelector('h1') && document.querySelector('h1').textContent.includes('VALLR')", timeout=15000)
+        wait_health(page)
+        page.wait_for_function("document.querySelector('h1') && document.querySelector('h1').textContent.includes('READ LIPS')", timeout=15000)
         page.wait_for_function("document.querySelectorAll('.sample-btn').length >= 2", timeout=15000)
-        page.wait_for_function(
-            "document.querySelector('#hw-tag') && "
-            "(document.querySelector('#hw-tag').textContent.includes('LAPTOP_CPU') || "
-            "document.querySelector('#hw-tag').textContent.includes('GPU_FULL'))",
-            timeout=20000,
-        )
         assert "LAPTOP_CPU" in page.locator("#hw-tag").inner_text() or "GPU_FULL" in page.locator("#hw-tag").inner_text()
 
-        # ---- Fixture layout preview (isolated test hook) ----
+        body_bg = page.evaluate("getComputedStyle(document.body).backgroundColor")
+        print("BODY_BG", body_bg)
+        assert body_bg == "rgb(247, 243, 232)", f"expected warm cream canvas, got {body_bg}"
+
+        # empty-state patterns across cards
+        for selector in (
+            "#block1-body .empty-state",
+            "#block2-body .empty-state",
+            "#block3-body .empty-state",
+            "#eval-empty .empty-state",
+            "#voice-empty .empty-state",
+        ):
+            assert page.locator(selector).count() == 1, f"missing empty state: {selector}"
+        assert page.locator("#voice-ready").evaluate("el => el.classList.contains('hidden')") is True
+        assert page.locator("#block1-body .empty-icon").count() == 1
+
+        page.screenshot(path=str(OUT / "ui_preview_empty.png"), full_page=True)
+
+        # hardware switch works
+        page.click("#mode-gpu")
+        assert page.get_attribute("#mode-gpu", "aria-pressed") == "true"
+        assert "GPU_FULL" in page.locator("#hw-tag").inner_text()
+        page.click("#mode-laptop")
+        assert page.get_attribute("#mode-laptop", "aria-pressed") == "true"
+        assert "LAPTOP_CPU" in page.locator("#hw-tag").inner_text()
+
+        # voice source segmented toggle works
+        page.locator(".seg-option", has_text="Upload Ref").click()
+        assert page.locator('input[name="voice-source"][value="upload_ref"]').is_checked()
+        page.locator(".seg-option", has_text="Clone Clip Speaker").click()
+        assert page.locator('input[name="voice-source"][value="clone_input"]').is_checked()
+
+        # ---------------- Empty state (mobile 390x844) ----------------
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_timeout(350)
+        check_overflow(page, "EMPTY_MOBILE")
+        page.screenshot(path=str(OUT / "ui_preview_empty_mobile.png"), full_page=True)
+
+        # ---------------- Populated fixture (desktop 1440x900) ----------------
+        page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(BASE + "/?fixture=1", wait_until="domcontentloaded")
+        wait_health(page)
         page.wait_for_selector("#fixture-banner:not(.hidden)", timeout=20000)
         page.wait_for_function(
             "document.querySelector('#card-block3 .sentence-quote') && "
@@ -77,6 +136,7 @@ def main() -> int:
         )
         assert "AUDIO STRIPPED" in page.locator("#strip-badge").inner_text()
         assert "0 Audio Streams" in page.locator("#strip-badge").inner_text()
+        assert "0 Audio Streams Verified" in page.locator("#strip-stamp").inner_text()
         assert page.locator("#wer-value").inner_text().strip() == "0.0%"
         assert page.locator("#match-status").inner_text().strip() == "PERFECT MATCH"
 
@@ -91,36 +151,58 @@ def main() -> int:
         assert page.locator(".phoneme-chip").count() >= 4
         assert page.locator(".chip").count() >= 1
         assert page.locator("#synth-text").inner_text().strip().startswith("Hello world")
+        assert page.locator("#block1-badge").inner_text().strip() != "—"
+        assert page.locator("#eval-stack").evaluate("el => !el.classList.contains('hidden')") is True
+        assert page.locator("#eval-empty .empty-state").count() == 0
 
-        # ---- History drawer ----
+        token_styles = page.evaluate(
+            """() => {
+              const cs = (sel) => getComputedStyle(document.querySelector(sel));
+              return {
+                workspaceShadow: cs('.workspace').boxShadow,
+                workspaceRadius: cs('.workspace').borderRadius,
+                workspaceBorder: cs('.workspace').borderTopWidth + ' ' + cs('.workspace').borderTopColor,
+                blockShadow: cs('.block-card').boxShadow,
+                blockRadius: cs('.block-card').borderRadius,
+                btnPrimaryBg: cs('.btn-primary').backgroundColor,
+                btnPrimaryShadow: cs('.btn-primary').boxShadow,
+                waveBg: cs('.wave-player').backgroundColor,
+                navBg: cs('.topnav').backgroundColor,
+              };
+            }"""
+        )
+        print("TOKEN_STYLES", json.dumps(token_styles))
+        assert token_styles["workspaceShadow"].endswith("6px 6px 0px 0px"), token_styles["workspaceShadow"]
+        assert token_styles["workspaceRadius"] == "24px", token_styles["workspaceRadius"]
+        assert token_styles["workspaceBorder"] == "2px rgb(24, 24, 27)", token_styles["workspaceBorder"]
+        assert token_styles["blockShadow"].endswith("4px 4px 0px 0px"), token_styles["blockShadow"]
+        assert token_styles["blockRadius"] == "18px", token_styles["blockRadius"]
+        assert token_styles["btnPrimaryBg"] == "rgb(24, 24, 27)", token_styles["btnPrimaryBg"]
+        assert token_styles["btnPrimaryShadow"].endswith("3px 3px 0px 0px"), token_styles["btnPrimaryShadow"]
+        assert token_styles["waveBg"] == "rgb(24, 24, 27)", token_styles["waveBg"]
+        assert token_styles["navBg"] == "rgb(255, 255, 255)", token_styles["navBg"]
+
+        page.screenshot(path=str(OUT / "ui_preview_populated.png"), full_page=True)
+
+        # history drawer
         page.click("#history-toggle")
         page.wait_for_selector("#history-drawer:not([hidden])")
         page.wait_for_selector(".history-item", timeout=10000)
         assert page.locator(".history-item").count() >= 1
-        page.screenshot(path=str(OUT / "desktop_fixture_history.png"), full_page=True)
+        page.screenshot(path=str(OUT / "ui_preview_populated_history.png"), full_page=True)
         page.click("#history-close")
         page.wait_for_function("document.querySelector('#history-drawer').hidden === true", timeout=5000)
-        page.screenshot(path=str(OUT / "desktop_fixture.png"), full_page=True)
 
-        # ---- Responsive screenshots ----
-        page.set_viewport_size({"width": 1366, "height": 768})
-        page.wait_for_timeout(350)
-        page.screenshot(path=str(OUT / "laptop_fixture.png"), full_page=True)
-
-        page.set_viewport_size({"width": 768, "height": 1024})
-        page.wait_for_timeout(350)
-        page.screenshot(path=str(OUT / "tablet_fixture.png"), full_page=True)
-
+        # ---------------- Populated fixture (mobile 390x844) ----------------
         page.set_viewport_size({"width": 390, "height": 844})
         page.wait_for_timeout(350)
-        overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
-        print("MOBILE_OVERFLOW_PX", overflow)
-        page.screenshot(path=str(OUT / "mobile_fixture.png"), full_page=True)
-        assert overflow <= 2, f"horizontal overflow at 390px: {overflow}px"
+        check_overflow(page, "POPULATED_MOBILE")
+        page.screenshot(path=str(OUT / "ui_preview_populated_mobile.png"), full_page=True)
 
-        # ---- Live job via sample clip button (real backend pipeline) ----
+        # ---------------- Live job via sample clip button (real backend pipeline) ----------------
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(BASE + "/", wait_until="domcontentloaded")
+        wait_health(page)
         page.wait_for_selector(".sample-btn", timeout=15000)
         silent_btn = page.locator(".sample-btn", has_text="Silent")
         if silent_btn.count() == 0:

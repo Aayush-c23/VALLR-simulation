@@ -211,7 +211,8 @@ def test_fastapi_health_frontend_and_fixture():
     r = client.get("/")
     assert r.status_code == 200
     assert "VALLR" in r.text
-    assert "MOUTH ROI" in r.text
+    assert "Mouth ROI" in r.text
+    assert "Audio-Strip" in r.text
 
     r = client.get("/app.js")
     assert r.status_code == 200

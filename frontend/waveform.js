@@ -2,7 +2,7 @@
 import { formatSeconds } from '/api.js';
 
 export class WaveformPlayer {
-  constructor(rootEl, accent = '#2ee6d6') {
+  constructor(rootEl, accent = '#E5B94E') {
     this.root = rootEl;
     this.canvas = rootEl.querySelector('.wave-canvas');
     this.playBtn = rootEl.querySelector('[data-role="play"]');
@@ -99,6 +99,18 @@ export class WaveformPlayer {
       if (token !== this.loadToken) return;
       this.buffer = decoded;
       this.duration = decoded.duration || 0;
+      try {
+        const channel = decoded.getChannelData(0);
+        let peak = 0;
+        const stride = Math.max(1, Math.floor(channel.length / 4000));
+        for (let i = 0; i < channel.length; i += stride) {
+          const v = Math.abs(channel[i]);
+          if (v > peak) peak = v;
+        }
+        this.peak = peak || 1;
+      } catch (_) {
+        this.peak = 1;
+      }
       this.playBtn.disabled = false;
       const layout = decoded.numberOfChannels > 1 ? 'stereo' : 'mono';
       this.statusEl.textContent = options.statusText || `${layout} · ${decoded.sampleRate} Hz`;
@@ -200,9 +212,9 @@ export class WaveformPlayer {
 
   _drawEmpty() {
     const { ctx, width, height } = this._setupCanvas();
-    ctx.strokeStyle = 'rgba(142,160,181,0.28)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([3, 4]);
+    ctx.strokeStyle = 'rgba(252, 249, 242, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 5]);
     ctx.beginPath();
     ctx.moveTo(8, height / 2);
     ctx.lineTo(width - 8, height / 2);
@@ -219,8 +231,8 @@ export class WaveformPlayer {
     const data = this.buffer.getChannelData(0);
     const total = data.length;
     const mid = height / 2;
-    const barWidth = 2;
-    const gap = 1;
+    const barWidth = 3;
+    const gap = 2;
     const cols = Math.max(1, Math.floor(width / (barWidth + gap)));
     const step = Math.max(1, Math.floor(total / cols));
     const playedCols = Math.floor(cols * Math.max(0, Math.min(1, progress)));
@@ -230,7 +242,8 @@ export class WaveformPlayer {
       const end = Math.min(total, start + step);
       let min = 1;
       let max = -1;
-      for (let i = start; i < end && i < total; i += Math.max(1, Math.floor(step / 24))) {
+      const sampleStride = Math.max(1, Math.floor(step / 32));
+      for (let i = start; i < end && i < total; i += sampleStride) {
         const v = data[i];
         if (v < min) min = v;
         if (v > max) max = v;
@@ -239,18 +252,20 @@ export class WaveformPlayer {
         min = 0;
         max = 0;
       }
-      const amp = Math.max(0.02, Math.min(1, Math.max(Math.abs(min), Math.abs(max))));
-      const barHeight = Math.max(2, amp * (height - 8));
+      const norm = 1 / Math.max(0.08, this.peak || 1);
+      const amp = Math.max(0.04, Math.min(1, Math.max(Math.abs(min), Math.abs(max)) * norm));
+      const barHeight = Math.max(3, amp * (height - 12));
       const x = c * (barWidth + gap) + 1;
 
-      if (c < playedCols) {
-        ctx.fillStyle = this.accent;
-        ctx.globalAlpha = 0.95;
-      } else {
-        ctx.fillStyle = this.accent;
-        ctx.globalAlpha = 0.32;
-      }
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = c < playedCols ? this.accent : 'rgba(252, 249, 242, 0.26)';
       ctx.fillRect(x, mid - barHeight / 2, barWidth, barHeight);
+    }
+
+    if (progress > 0) {
+      const px = Math.max(1, Math.min(width - 1, progress * width));
+      ctx.fillStyle = '#FCF9F2';
+      ctx.fillRect(px - 1, 4, 2, height - 8);
     }
     ctx.globalAlpha = 1;
   }

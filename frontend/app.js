@@ -16,6 +16,7 @@ const state = {
   pollTimer: null,
   pollJobId: null,
   lastMedia: {},
+  lastRevealKey: null,
   recording: false,
   mediaRecorder: null,
   stream: null,
@@ -102,6 +103,16 @@ function cacheEls() {
     historyClose: $('history-close'),
     historyList: $('history-list'),
     drawerBackdrop: $('drawer-backdrop'),
+    stripStamp: $('strip-stamp'),
+    stripStampText: $('strip-stamp-text'),
+    placeholderAction: $('placeholder-action'),
+    evalEmpty: $('eval-empty'),
+    evalStack: $('eval-stack'),
+    voiceEmpty: $('voice-empty'),
+    voiceReady: $('voice-ready'),
+    cardBlock1: $('card-block1'),
+    cardBlock2: $('card-block2'),
+    cardBlock3: $('card-block3'),
   };
 }
 
@@ -576,6 +587,7 @@ function renderRoi(job) {
     els.roiVideo.classList.remove('hidden');
     if (state.lastMedia.roi !== roiUrl) {
       state.lastMedia.roi = roiUrl;
+      if (thumbUrl) els.roiVideo.poster = thumbUrl;
       els.roiVideo.src = roiUrl;
       els.roiVideo.load();
       els.roiVideo.play().catch(() => {});
@@ -616,6 +628,8 @@ function renderInputPreview(job) {
     const key = `${job.id}|${url}`;
     if (state.lastMedia.input !== key) {
       state.lastMedia.input = key;
+      if (urls.input_thumbnail) els.inputVideo.poster = urls.input_thumbnail;
+      else els.inputVideo.removeAttribute('poster');
       showInputVideoUrl(url);
     }
   }
@@ -641,11 +655,49 @@ function makeMissingBox(title, codeText, hint) {
   return box;
 }
 
+function iconSvg(name) {
+  const icons = {
+    wave: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12h3l2-5 3 10 3-13 3 12 2-7 3 3h3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    layers: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M3 12l9 5 9-5M3 16l9 5 9-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>',
+    spark: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l2.3 6.2 6.2 2.3-6.2 2.3L12 19.5l-2.3-6.2L3.5 11l6.2-2.3L12 2.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>',
+    text: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 11h14M5 16h9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="19" cy="16" r="1.6" fill="currentColor"/></svg>',
+    mic: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  };
+  return icons[name] || icons.wave;
+}
+
+function makeEmptyState({ icon = 'wave', title, copy, actionLabel, action }) {
+  const wrap = el('div', 'empty-state');
+  const tile = el('span', 'empty-icon');
+  tile.innerHTML = iconSvg(icon);
+  wrap.appendChild(tile);
+  const copyBlock = el('div', 'empty-copy-block');
+  copyBlock.appendChild(el('p', 'empty-title', title || ''));
+  if (copy) copyBlock.appendChild(el('p', 'empty-text', copy));
+  wrap.appendChild(copyBlock);
+  if (actionLabel && typeof action === 'function') {
+    const btn = el('button', 'btn btn-secondary btn-small empty-action', actionLabel);
+    btn.type = 'button';
+    btn.addEventListener('click', action);
+    wrap.appendChild(btn);
+  }
+  return wrap;
+}
+
+function runFirstSample() {
+  if (state.samples && state.samples.length) {
+    submitSample(state.samples[0]);
+  } else {
+    setHint('Add a clip to ./samples or record one to get started.', '');
+  }
+}
+
 function renderBlock1(job) {
   const body = els.block1Body;
   body.replaceChildren();
   const b1 = (job && job.blocks && job.blocks.block1) || {};
   const stage = (job && job.stages && job.stages.vallr_stage1) || { status: 'pending' };
+  if (els.cardBlock1) els.cardBlock1.classList.toggle('has-data', b1.status === 'done');
 
   if (stage.status === 'weights_missing') {
     setBlockBadge(els.block1Badge, 'WEIGHTS MISSING', 'warn');
@@ -662,7 +714,13 @@ function renderBlock1(job) {
   }
   if (stage.status === 'running') {
     setBlockBadge(els.block1Badge, 'PROCESSING', '');
-    body.appendChild(el('p', 'pending-copy', 'VALLR Video Transformer decoding phoneme CTC…'));
+    body.appendChild(
+      makeEmptyState({
+        icon: 'wave',
+        title: 'VALLR is reading the mouth crop…',
+        copy: 'The VideoMAE backbone and CTC head are decoding ARPAbet phonemes from 16 sampled frames.',
+      })
+    );
     resetBlock1Stats();
     return;
   }
@@ -691,12 +749,26 @@ function renderBlock1(job) {
   }
   if (stage.status === 'skipped') {
     setBlockBadge(els.block1Badge, 'SKIPPED', 'warn');
-    body.appendChild(el('p', 'empty-copy', stage.detail || 'VALLR Stage 1 skipped.'));
+    body.appendChild(
+      makeEmptyState({
+        icon: 'wave',
+        title: 'Stage 1 was skipped',
+        copy: stage.detail || 'VALLR Stage 1 did not run for this clip.',
+      })
+    );
     resetBlock1Stats();
     return;
   }
-  setBlockBadge(els.block1Badge, '—', '');
-  body.appendChild(el('p', 'empty-copy', 'Run a clip to decode ARPAbet phonemes from the lip crop.'));
+  setBlockBadge(els.block1Badge, '', '');
+  body.appendChild(
+    makeEmptyState({
+      icon: 'wave',
+      title: 'Phonemes will appear here',
+      copy: 'Record or upload a clip — VALLR reads only the silent mouth crop and emits ARPAbet phonemes.',
+      actionLabel: 'Start Recording',
+      action: startRecording,
+    })
+  );
   resetBlock1Stats();
 }
 
@@ -705,12 +777,13 @@ function renderBlock2(job) {
   body.replaceChildren();
   const b2 = (job && job.blocks && job.blocks.block2) || {};
   const stage = (job && job.stages && job.stages.vallr_stage2) || { status: 'pending' };
+  if (els.cardBlock2) els.cardBlock2.classList.toggle('has-data', b2.status === 'done');
 
   if (stage.status === 'weights_missing') {
     setBlockBadge(els.block2Badge, 'STAGE 2 WAITING', 'warn');
     body.appendChild(
       makeMissingBox(
-        'Stage 2 waiting on Stage 1',
+        'Stage 2 is waiting on Stage 1',
         'weights/vallr/vallr_pretrained.pth',
         'VALLR pretrained weights are missing, so no phoneme stream is available for Stage 2.'
       )
@@ -720,13 +793,19 @@ function renderBlock2(job) {
   }
   if (stage.status === 'running') {
     setBlockBadge(els.block2Badge, 'PROCESSING', '');
-    body.appendChild(el('p', 'pending-copy', 'Reconstructing words from the phoneme stream…'));
+    body.appendChild(
+      makeEmptyState({
+        icon: 'layers',
+        title: 'Reconstructing the raw sentence…',
+        copy: 'Stage 2 turns the phoneme stream into words before any grammar or homophone polish.',
+      })
+    );
     els.block2Note.textContent = '—';
     return;
   }
   if (b2.status === 'done') {
     const isFallback = b2.mode === 'dictionary_fallback';
-    setBlockBadge(els.block2Badge, isFallback ? 'DICTIONARY FALLBACK' : 'STAGE 2 LLM', isFallback ? 'warn' : 'done');
+    setBlockBadge(els.block2Badge, isFallback ? 'CMUDICT FALLBACK' : 'VALLR STAGE 2', isFallback ? 'warn' : 'done');
     if (b2.sentence) {
       body.appendChild(el('p', 'sentence-quote', b2.sentence));
     } else {
@@ -743,12 +822,26 @@ function renderBlock2(job) {
   }
   if (stage.status === 'skipped') {
     setBlockBadge(els.block2Badge, 'SKIPPED', 'warn');
-    body.appendChild(el('p', 'empty-copy', stage.detail || 'Stage 2 skipped.'));
+    body.appendChild(
+      makeEmptyState({
+        icon: 'layers',
+        title: 'Stage 2 was skipped',
+        copy: stage.detail || 'No phoneme stream was available for reconstruction.',
+      })
+    );
     els.block2Note.textContent = '—';
     return;
   }
-  setBlockBadge(els.block2Badge, '—', '');
-  body.appendChild(el('p', 'empty-copy', 'The raw phoneme-to-sentence reconstruction appears here before any post-processing.'));
+  setBlockBadge(els.block2Badge, '', '');
+  body.appendChild(
+    makeEmptyState({
+      icon: 'layers',
+      title: 'The raw sentence lands here',
+      copy: 'Stage 2 turns the decoded phoneme stream into words before the editorial cleanup pass.',
+      actionLabel: 'Load Sample Clip',
+      action: runFirstSample,
+    })
+  );
   els.block2Note.textContent = '—';
 }
 
@@ -783,16 +876,23 @@ function renderBlock3(job) {
   body.replaceChildren();
   const b3 = (job && job.blocks && job.blocks.block3) || {};
   const stage = (job && job.stages && job.stages.llm) || { status: 'pending' };
+  if (els.cardBlock3) els.cardBlock3.classList.toggle('has-data', b3.status === 'done' && Boolean(b3.sentence));
 
   if (stage.status === 'running') {
     setBlockBadge(els.block3Badge, 'REFINING', '');
-    body.appendChild(el('p', 'pending-copy', 'LLM post-processor correcting viseme/homophone confusions…'));
+    body.appendChild(
+      makeEmptyState({
+        icon: 'spark',
+        title: 'Refining the sentence…',
+        copy: 'The post-processor fixes viseme/homophone confusions and grammar using Block 1 + Block 2.',
+      })
+    );
     renderChangeChips([]);
     els.block3Note.textContent = '—';
     return;
   }
   if (b3.status === 'done' && b3.sentence) {
-    setBlockBadge(els.block3Badge, 'CONTEXT & SYNTAX REFINED', 'done');
+    setBlockBadge(els.block3Badge, 'REFINED', 'done');
     body.appendChild(el('p', 'sentence-quote', b3.sentence));
     renderChangeChips(b3.changes || []);
     const parts = [];
@@ -806,7 +906,13 @@ function renderBlock3(job) {
   }
   if (stage.status === 'skipped') {
     setBlockBadge(els.block3Badge, 'SKIPPED', 'warn');
-    body.appendChild(el('p', 'empty-copy', stage.detail || 'LLM post-processing skipped.'));
+    body.appendChild(
+      makeEmptyState({
+        icon: 'spark',
+        title: 'Post-processing was skipped',
+        copy: stage.detail || 'There was no Stage 2 sentence to refine.',
+      })
+    );
     renderChangeChips([]);
     els.block3Note.textContent = '—';
     return;
@@ -818,8 +924,16 @@ function renderBlock3(job) {
     els.block3Note.textContent = '—';
     return;
   }
-  setBlockBadge(els.block3Badge, '—', '');
-  body.appendChild(el('p', 'empty-copy', 'Viseme/homophone fixes and grammar cleanup land here, with word-level change chips.'));
+  setBlockBadge(els.block3Badge, '', '');
+  body.appendChild(
+    makeEmptyState({
+      icon: 'spark',
+      title: 'The refined sentence lands here',
+      copy: 'LLM post-processing fixes viseme confusions and grammar while staying faithful to the phoneme stream.',
+      actionLabel: 'Load Sample Clip',
+      action: runFirstSample,
+    })
+  );
   renderChangeChips([]);
   els.block3Note.textContent = '—';
 }
@@ -835,18 +949,34 @@ function setMatchBadge(text) {
   node.textContent = text || 'AWAITING RUN';
 }
 
+function showEvalEmpty({ title, copy, actionLabel, action }) {
+  if (!els.evalEmpty || !els.evalStack) return;
+  els.evalEmpty.replaceChildren(makeEmptyState({ icon: 'text', title, copy, actionLabel, action }));
+  els.evalEmpty.classList.remove('hidden');
+  els.evalStack.classList.add('hidden');
+}
+
+function hideEvalEmpty() {
+  if (!els.evalEmpty || !els.evalStack) return;
+  els.evalEmpty.classList.add('hidden');
+  els.evalEmpty.replaceChildren();
+  els.evalStack.classList.remove('hidden');
+}
+
 function renderEvaluation(job) {
   const ev = (job && job.evaluation) || {};
   const asr = (job && job.asr) || {};
   if (!job) {
-    els.saidText.className = 'eval-text placeholder-text';
-    els.saidText.textContent = '—';
-    els.guessedText.className = 'eval-text placeholder-text';
-    els.guessedText.textContent = '—';
+    els.asrTag.textContent = 'WHISPER —';
     els.werValue.textContent = '—';
     els.cerValue.textContent = '—';
     setMatchBadge('AWAITING RUN');
-    els.asrTag.textContent = 'WHISPER —';
+    showEvalEmpty({
+      title: 'No comparison yet',
+      copy: 'Whisper transcribes the stripped audio.wav and lines it up against our guessed sentence, word by word.',
+      actionLabel: 'Load Sample Clip',
+      action: runFirstSample,
+    });
     return;
   }
 
@@ -860,11 +990,19 @@ function renderEvaluation(job) {
 
   if (!ev.match_status) {
     const pending = job.status === 'running' || job.status === 'queued';
-    const msg = job.status === 'queued' ? 'Waiting in queue…' : pending ? 'Awaiting pipeline result…' : 'No evaluation data.';
-    els.saidText.className = 'eval-text placeholder-text';
-    els.saidText.textContent = msg;
-    els.guessedText.className = 'eval-text placeholder-text';
-    els.guessedText.textContent = msg;
+    if (asr.has_audio === false) {
+      showEvalEmpty({
+        title: 'Silent video detected',
+        copy: 'Whisper found no audio track, so the final comparison will be stamped SILENT INPUT.',
+      });
+    } else {
+      showEvalEmpty({
+        title: pending ? 'Comparison is being prepared…' : 'No comparison data',
+        copy: pending
+          ? 'Whisper and VALLR results will be aligned here with WER, CER and word-level highlights.'
+          : 'This run did not produce an evaluation.',
+      });
+    }
     els.werValue.textContent = '—';
     els.cerValue.textContent = '—';
     setMatchBadge(pending ? 'RUNNING' : 'AWAITING RUN');
@@ -872,6 +1010,7 @@ function renderEvaluation(job) {
   }
 
   if (ev.has_audio === false || ev.match_status === 'SILENT INPUT') {
+    hideEvalEmpty();
     els.saidText.className = 'eval-text placeholder-text';
     els.saidText.textContent = 'Silent video — no audio track to compare.';
     els.guessedText.className = 'eval-text placeholder-text';
@@ -883,6 +1022,7 @@ function renderEvaluation(job) {
   }
 
   if (ev.match_status === 'NO PREDICTION') {
+    hideEvalEmpty();
     els.saidText.className = 'eval-text placeholder-text';
     els.saidText.textContent = ev.ref_text || '—';
     els.guessedText.className = 'eval-text placeholder-text';
@@ -893,6 +1033,7 @@ function renderEvaluation(job) {
     return;
   }
 
+  hideEvalEmpty();
   els.saidText.className = 'eval-text';
   els.guessedText.className = 'eval-text';
   els.saidText.replaceChildren();
@@ -936,6 +1077,28 @@ function renderVoice(job) {
   const tts = (job && job.tts) || {};
   const text = String(b3.sentence || b2.sentence || '').trim();
   els.synthText.textContent = text || '—';
+
+  if (!job) {
+    if (els.voiceEmpty) {
+      els.voiceEmpty.replaceChildren(
+        makeEmptyState({
+          icon: 'mic',
+          title: 'Hear the recreated voice',
+          copy: 'Once a clip is decoded, compare the extracted speaker reference with Chatterbox’s zero-shot clone in the A/B players.',
+          actionLabel: 'Load Sample Clip',
+          action: runFirstSample,
+        })
+      );
+      els.voiceEmpty.classList.remove('hidden');
+    }
+    if (els.voiceReady) els.voiceReady.classList.add('hidden');
+  } else {
+    if (els.voiceEmpty) {
+      els.voiceEmpty.classList.add('hidden');
+      els.voiceEmpty.replaceChildren();
+    }
+    if (els.voiceReady) els.voiceReady.classList.remove('hidden');
+  }
 
   if (!job) {
     els.ttsTag.textContent = 'CHATTERBOX —';
@@ -1079,8 +1242,15 @@ function renderJob(job) {
     els.stripBadge.classList.remove('hidden');
     els.stripBadgeText.textContent =
       `AUDIO STRIPPED FOR VALLR INFERENCE (${strip.audio_streams ?? 0} Audio Streams)`;
+    if (els.stripStamp) {
+      if (els.stripStampText) {
+        els.stripStampText.textContent = `${strip.audio_streams ?? 0} Audio Streams Verified`;
+      }
+      els.stripStamp.classList.remove('hidden');
+    }
   } else {
     els.stripBadge.classList.add('hidden');
+    if (els.stripStamp) els.stripStamp.classList.add('hidden');
   }
 
   renderInputPreview(job);
@@ -1105,13 +1275,40 @@ function renderJob(job) {
 
   const doneCount = STEP_STAGES.filter((s) => job.stages && job.stages[s] && job.stages[s].status === 'done').length;
   setPipelineStatus(job.status || 'queued', doneCount);
+
+  const terminal = ['completed', 'partial', 'error'].includes(job.status);
+  const revealKey = `${job.id}:${job.status}`;
+  if (terminal && state.lastRevealKey !== revealKey) {
+    state.lastRevealKey = revealKey;
+    revealResults();
+  }
+}
+
+function revealResults() {
+  const targets = [
+    els.cardBlock1,
+    els.cardBlock2,
+    els.cardBlock3,
+    document.querySelector('.eval-panel'),
+    document.querySelector('.voice-panel'),
+  ].filter(Boolean);
+  targets.forEach((node, i) => {
+    node.classList.remove('reveal-in');
+    node.style.setProperty('--reveal-delay', `${i * 70}ms`);
+    void node.offsetWidth;
+    node.classList.add('reveal-in');
+  });
 }
 
 function resetJobView() {
   state.job = null;
   state.lastMedia = {};
+  state.lastRevealKey = null;
   els.fixtureBanner.classList.add('hidden');
   els.stripBadge.classList.add('hidden');
+  if (els.stripStamp) els.stripStamp.classList.add('hidden');
+  if (els.stripStampText) els.stripStampText.textContent = '0 Audio Streams Verified';
+  document.querySelectorAll('.reveal-in').forEach((node) => node.classList.remove('reveal-in'));
   els.blocksMeta.textContent = 'Phonemes → Initial Sentence → Refined Sentence';
   renderStepper(null);
   renderTelemetry(null);
@@ -1218,6 +1415,19 @@ function bindEvents() {
   els.modeLaptop.addEventListener('click', () => setMode('LAPTOP_CPU'));
   els.modeGpu.addEventListener('click', () => setMode('GPU_FULL'));
 
+  if (els.placeholderAction) els.placeholderAction.addEventListener('click', startRecording);
+
+  document.querySelectorAll('.nav-pill').forEach((link) => {
+    link.addEventListener('click', () => {
+      document.querySelectorAll('.nav-pill').forEach((node) => {
+        node.classList.remove('active');
+        node.removeAttribute('aria-current');
+      });
+      link.classList.add('active');
+      link.setAttribute('aria-current', 'location');
+    });
+  });
+
   els.recordBtn.addEventListener('click', toggleRecording);
   els.uploadVideoBtn.addEventListener('click', () => els.videoFileInput.click());
   els.uploadRefBtn.addEventListener('click', () => els.refFileInput.click());
@@ -1284,12 +1494,21 @@ function bindEvents() {
 
 async function init() {
   cacheEls();
-  originalPlayer = new WaveformPlayer($('player-original'), '#f6b84a');
-  recreatedPlayer = new WaveformPlayer($('player-recreated'), '#a98bff');
-  originalPlayer.clear('No audio loaded');
-  recreatedPlayer.clear('No audio loaded');
+  originalPlayer = new WaveformPlayer($('player-original'), '#E5B94E');
+  recreatedPlayer = new WaveformPlayer($('player-recreated'), '#E5B94E');
+  originalPlayer.clear('Awaiting clip');
+  recreatedPlayer.clear('Awaiting clip');
   bindEvents();
   renderStepper(null);
+  renderTelemetry(null);
+  renderRoi(null);
+  renderBlock1(null);
+  renderBlock2(null);
+  renderBlock3(null);
+  renderEvaluation(null);
+  renderVoice(null);
+  renderFooter(null);
+  setPipelineStatus('idle', 0);
   await Promise.allSettled([loadHealth(), loadSamples()]);
   const params = new URLSearchParams(window.location.search);
   if (params.get('fixture') === '1') {
