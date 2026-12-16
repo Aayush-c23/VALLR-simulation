@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend import config, media_utils, pipeline
@@ -326,7 +326,33 @@ def api_fixture_job(voice_source: str = "clone_input", hw_mode: Optional[str] = 
 # Static media + SPA
 # ---------------------------------------------------------------------------
 
-app.mount("/media", StaticFiles(directory=str(config.TEMP_DIR)), name="media")
+_MEDIA_EXTS = {
+    ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+    ".wav", ".mp3", ".m4a", ".ogg", ".flac",
+    ".jpg", ".jpeg", ".png",
+}
+
+
+@app.get("/media/{job_id}/{filename}")
+def api_media(job_id: str, filename: str) -> FileResponse:
+    """Whitelisted job artifact serving (never exposes job.json/history)."""
+    if not pipeline._JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    if "/" in filename or "\\" in filename or filename.startswith("."):
+        raise HTTPException(status_code=404, detail="Not found")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in _MEDIA_EXTS:
+        raise HTTPException(status_code=404, detail="Not found")
+    path = (config.TEMP_DIR / job_id / filename).resolve()
+    try:
+        path.relative_to(config.TEMP_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(path)
+
+
 app.mount("/samples-media", StaticFiles(directory=str(config.SAMPLES_DIR)), name="samples-media")
 app.mount("/", StaticFiles(directory=str(config.FRONTEND_DIR), html=True), name="frontend")
 

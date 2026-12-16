@@ -240,6 +240,13 @@ def test_fastapi_health_frontend_and_fixture():
     blob = json.dumps(job)
     assert "C:\\\\Users" not in blob and "C:/Users" not in blob
 
+    # media route serves whitelisted artifacts only (never job.json/history)
+    urls = job.get("media_urls", {})
+    assert urls.get("audio", "").startswith(f"/media/{job_id}/")
+    assert client.get(urls["audio"]).status_code == 200
+    assert client.get(f"/media/{job_id}/job.json").status_code == 404
+    assert client.get(f"/media/{job_id}/../history.json").status_code == 404
+
     # history contains the fixture job
     r = client.get("/api/history")
     assert r.status_code == 200
