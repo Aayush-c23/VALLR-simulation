@@ -35,6 +35,54 @@ def _write_result(path: Path, result: dict) -> None:
     print("RESULT " + json.dumps(result), flush=True)
 
 
+def _turbo_cached() -> bool:
+    """True when the ~3.9 GB Chatterbox-Turbo snapshot is already in the HF cache."""
+    try:
+        hub = os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE")
+        if hub:
+            base = Path(hub)
+        else:
+            hf_home = os.getenv("HF_HOME")
+            base = (Path(hf_home) / "hub") if hf_home else Path.home() / ".cache" / "huggingface" / "hub"
+        repo = base / "models--ResembleAI--chatterbox-turbo"
+        if not repo.is_dir():
+            return False
+        for p in repo.rglob("t3_turbo_v1.safetensors"):
+            if p.is_file() and p.stat().st_size > 100_000_000:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _turbo_file() -> Path | None:
+    """Locate chatterbox/tts_turbo.py without importing the (heavy) package."""
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("chatterbox")
+        if not spec or not spec.submodule_search_locations:
+            return None
+        for loc in spec.submodule_search_locations:
+            f = Path(loc) / "tts_turbo.py"
+            if f.is_file():
+                return f
+    except Exception:
+        return None
+    return None
+
+
+def _nano_supported() -> bool:
+    """Check the installed chatterbox tts_turbo source for a Nano variant without importing torch."""
+    f = _turbo_file()
+    if f is None:
+        return False
+    try:
+        return "nano" in f.read_text(encoding="utf-8", errors="ignore").lower()
+    except Exception:
+        return True
+
+
 def _prepare_reference(ref_path: Path, out_dir: Path):
     """Validate, trim, or pad the reference clip. Returns (path_or_None, info dict)."""
     info = {"input": str(ref_path), "used": False, "padded": False, "trimmed": False, "note": ""}
@@ -137,6 +185,44 @@ def main() -> int:
         _write_result(result_path, base_result)
         return 0
 
+    if mode == "LAPTOP_CPU":
+        allow_turbo_cpu = os.getenv("CHATTERBOX_ALLOW_TURBO_CPU", "false").lower() in ("1", "true", "yes")
+        turbo_file = _turbo_file()
+        if turbo_file is None:
+            base_result.update(
+                {
+                    "status": "tts_unavailable",
+                    "error": "chatterbox.tts_turbo is not importable in .venv_tts.",
+                    "expected_package": "chatterbox-tts",
+                    "expected_venv": ".venv_tts",
+                    "manual_hint": (
+                        f"Install chatterbox in the isolated TTS venv: {config.TTS_PYTHON_REL} -m pip install chatterbox-tts soundfile"
+                    ),
+                    "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                }
+            )
+            _write_result(result_path, base_result)
+            return 0
+        if not (_nano_supported() or allow_turbo_cpu or _turbo_cached()):
+            base_result.update(
+                {
+                    "status": "tts_unavailable",
+                    "error": "Installed chatterbox-tts does not support nano=True (Chatterbox-Nano).",
+                    "expected_package": "chatterbox-tts build exposing Chatterbox-Nano (from_pretrained(device='cpu', nano=True))",
+                    "expected_path": "Hugging Face cache: ResembleAI/chatterbox-turbo (~3.9 GB)",
+                    "nano_supported": False,
+                    "manual_hint": (
+                        "Laptop-safe guard: the installed chatterbox-tts 0.1.7 has no Nano model and "
+                        "Chatterbox-Turbo is ~3.9 GB (needs GPU_FULL). Install a chatterbox-tts build "
+                        "that supports nano=True, run on the GPU PC, or set CHATTERBOX_ALLOW_TURBO_CPU=true "
+                        "to force the Turbo model on CPU."
+                    ),
+                    "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                }
+            )
+            _write_result(result_path, base_result)
+            return 0
+
     try:
         from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
     except Exception as exc:
@@ -145,9 +231,9 @@ def main() -> int:
                 "status": "tts_unavailable",
                 "error": f"{type(exc).__name__}: {exc}",
                 "expected_package": "chatterbox-tts",
-                "expected_venv": str(config.TTS_VENV_DIR),
+                "expected_venv": ".venv_tts",
                 "manual_hint": (
-                    f"Install chatterbox in the isolated TTS venv: {config.TTS_PYTHON} -m pip install chatterbox-tts soundfile"
+                    f"Install chatterbox in the isolated TTS venv: {config.TTS_PYTHON_REL} -m pip install chatterbox-tts soundfile"
                 ),
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
             }
@@ -175,7 +261,28 @@ def main() -> int:
             else:
                 model = ChatterboxTurboTTS.from_pretrained(device=device)
         except TypeError:
-            # Older/newer package without the nano kwarg
+            # Installed chatterbox-tts build does not expose the Nano variant
+            # (PyPI 0.1.7 only ships Chatterbox-Turbo, ~3.9 GB of weights).
+            allow_turbo_cpu = os.getenv("CHATTERBOX_ALLOW_TURBO_CPU", "false").lower() in ("1", "true", "yes")
+            if mode == "LAPTOP_CPU" and not (allow_turbo_cpu or _turbo_cached()):
+                base_result.update(
+                    {
+                        "status": "tts_unavailable",
+                        "error": "Installed chatterbox-tts does not support nano=True (Chatterbox-Nano).",
+                        "expected_package": "chatterbox-tts build exposing Chatterbox-Nano (from_pretrained(device='cpu', nano=True))",
+                        "expected_path": "Hugging Face cache: ResembleAI/chatterbox-turbo (~3.9 GB)",
+                        "nano_supported": False,
+                        "manual_hint": (
+                            "Laptop-safe guard: the installed chatterbox-tts 0.1.7 has no Nano model and "
+                            "Chatterbox-Turbo is ~3.9 GB (needs GPU_FULL). Install a chatterbox-tts build "
+                            "that supports nano=True, run on the GPU PC, or set CHATTERBOX_ALLOW_TURBO_CPU=true "
+                            "to force the Turbo model on CPU."
+                        ),
+                        "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                    }
+                )
+                _write_result(result_path, base_result)
+                return 0
             model = ChatterboxTurboTTS.from_pretrained(device=device)
             model_label = "chatterbox-turbo"
 

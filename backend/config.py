@@ -35,6 +35,24 @@ VALLR_WEIGHTS_URL = (
 )
 VALLR_WEIGHTS_FILENAME = "vallr_pretrained.pth"
 VALLR_WEIGHTS_EXPECTED = VALLR_WEIGHTS_DIR / VALLR_WEIGHTS_FILENAME
+VALLR_WEIGHTS_REL = "weights/vallr/vallr_pretrained.pth"
+STAGE2_DIR_REL = "weights/vallr/stage2_llm"
+
+
+def display_path(p: Any) -> str:
+    """Portable display path: project-relative POSIX when inside the repo."""
+    if p is None:
+        return ""
+    try:
+        path = Path(str(p))
+        if path.is_absolute():
+            try:
+                return path.relative_to(ROOT).as_posix()
+            except Exception:
+                return path.name
+        return str(p).replace("\\", "/")
+    except Exception:
+        return str(p)
 
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
@@ -49,6 +67,7 @@ def _tts_python() -> Path:
 
 TTS_PYTHON = _tts_python()
 TTS_VENV_DIR = ROOT / ".venv_tts"
+TTS_PYTHON_REL = ".venv_tts/Scripts/python.exe" if os.name == "nt" else ".venv_tts/bin/python"
 MAIN_VENV_DIR = ROOT / ".venv"
 
 # ---------------------------------------------------------------------------
@@ -215,8 +234,9 @@ def tts_venv_status() -> Dict[str, Any]:
                 if p.is_dir():
                     chatterbox_dir = p
                     break
+    tts_rel = ".venv_tts/Scripts/python.exe" if os.name == "nt" else ".venv_tts/bin/python"
     return {
-        "python_path": str(TTS_PYTHON),
+        "python_path": tts_rel,
         "venv_present": python_exists,
         "chatterbox_installed": chatterbox_dir is not None,
     }
@@ -281,32 +301,32 @@ def asset_status() -> Dict[str, Any]:
     return {
         "vallr": {
             "present": weights is not None,
-            "path": str(weights) if weights else None,
-            "expected_path": str(VALLR_WEIGHTS_EXPECTED),
+            "path": display_path(weights) if weights else None,
+            "expected_path": VALLR_WEIGHTS_REL,
             "download_url": VALLR_WEIGHTS_URL,
             "manual_hint": (
                 f"Download the pretrained VALLR checkpoint from {VALLR_WEIGHTS_URL} "
-                f"and save it to {VALLR_WEIGHTS_EXPECTED}"
+                f"and save it to {VALLR_WEIGHTS_REL}"
             ),
         },
         "stage2": {
             "present": stage2 is not None,
-            "path": str(stage2) if stage2 else None,
-            "expected_path": str(STAGE2_DIR_DEFAULT),
+            "path": display_path(stage2) if stage2 else None,
+            "expected_path": STAGE2_DIR_REL,
             "manual_hint": (
                 "Stage 2 (phoneme-to-sentence LLM) weights are not shipped in the public repo. "
                 "Fine-tune with external/VALLR/Models/Llama.py or place a merged/LoRA model in "
-                f"{STAGE2_DIR_DEFAULT}. A deterministic CMUdict decoder is used as fallback."
+                f"{STAGE2_DIR_REL}. A deterministic CMUdict decoder is used as fallback."
             ),
         },
         "tts": {
             **tts,
             "expected_package": "chatterbox-tts",
             "manual_hint": (
-                f"Run: {TTS_PYTHON} -m pip install chatterbox-tts soundfile"
+                f"Run: {tts['python_path']} -m pip install chatterbox-tts soundfile"
             ),
         },
-        "ffmpeg": {"path": FFMPEG, "ffprobe": FFPROBE, "version": _ffmpeg_version()},
+        "ffmpeg": {"path": "ffmpeg (PATH)", "ffprobe": "ffprobe (PATH)", "version": _ffmpeg_version()},
         "faster_whisper": {
             "installed": _module_available("faster_whisper"),
             "cpu_model": os.getenv("WHISPER_CPU_MODEL", "tiny.en"),

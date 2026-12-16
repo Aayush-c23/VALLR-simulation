@@ -321,13 +321,13 @@ def main() -> int:
 
     if weights_path is None:
         manual_hint = (
-            f"Place the pretrained VALLR checkpoint at {expected} (download link: "
+            f"Place the pretrained VALLR checkpoint at {config.VALLR_WEIGHTS_REL} (download link: "
             f"{config.VALLR_WEIGHTS_URL}). Then re-run the job — no code changes needed."
         )
         result = {
             "status": "weights_missing",
-            "expected_path": str(expected),
-            "weights_dir": str(config.VALLR_WEIGHTS_DIR),
+            "expected_path": config.VALLR_WEIGHTS_REL,
+            "weights_dir": "weights/vallr",
             "download_url": config.VALLR_WEIGHTS_URL,
             "manual_hint": manual_hint,
             "stage1": {"status": "weights_missing", "phonemes": [], "phoneme_string": ""},
@@ -357,9 +357,9 @@ def main() -> int:
 
         # ---- Stage 1: phoneme CTC ----
         frames, total_video_frames = load_sampled_frames(Path(args.input))
-        # frames: (T, C, H, W) -> (B, C, T, H, W) layout expected by VideoMAE (V1) and ML_VALLR (V2)
-        video_tensor = torch.from_numpy(frames).unsqueeze(0).float()  # (1, T, C, H, W)
-        video_tensor = video_tensor.permute(0, 2, 1, 3, 4).contiguous()  # (1, 3, 16, 224, 224)
+        # frames: (T, C, H, W) -> (B, T, C, H, W), the exact layout VALLR's load_videos feeds
+        # to VideoMAE (V1). ML_VALLR (V2) permutes this to (B, C, T, H, W) internally.
+        video_tensor = torch.from_numpy(frames).unsqueeze(0).float()  # (1, 16, 3, 224, 224)
 
         sys.path.insert(0, str(config.VALLR_REPO_DIR))
 
@@ -417,7 +417,7 @@ def main() -> int:
             "ctc_steps": int(probs_t.shape[0]),
             "confidence": confidence,
             "model_version": version,
-            "weights_path": str(weights_path),
+            "weights_path": config.display_path(weights_path),
             "checkpoint_load": load_note,
             "latency_ms": stage1_latency,
         }
@@ -461,7 +461,7 @@ def main() -> int:
                     "Stage 2 fine-tuned LLM weights not present in weights/vallr/stage2_llm; "
                     "deterministic CMUdict phoneme-to-word decoder used as fallback."
                 ),
-                "expected_stage2_dir": str(config.STAGE2_DIR_DEFAULT),
+                "expected_stage2_dir": config.STAGE2_DIR_REL,
             }
         stage2_latency = round((time.perf_counter() - stage2_started) * 1000, 1)
         timings["vallr_stage2_ms"] = stage2_latency
@@ -473,7 +473,7 @@ def main() -> int:
             "version": version,
             "device": str(device),
             "device_type": "cuda" if use_cuda else "cpu",
-            "weights_path": str(weights_path),
+            "weights_path": config.display_path(weights_path),
             "stage1": stage1,
             "stage2": stage2,
             "timings_ms": timings,
@@ -489,7 +489,7 @@ def main() -> int:
             "status": "error",
             "error": f"{type(exc).__name__}: {exc}",
             "traceback": traceback.format_exc()[-1500:],
-            "weights_path": str(weights_path),
+            "weights_path": config.display_path(weights_path),
             "stage1": {"status": "error", "phonemes": [], "phoneme_string": ""},
             "stage2": {"status": "error", "sentence": "", "mode": "none"},
         }

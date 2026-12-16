@@ -93,6 +93,11 @@ def _public_job(job: Dict[str, Any]) -> Dict[str, Any]:
         pub["vallr_detail"]["weights_path"] = _rel_display(pub["vallr_detail"]["weights_path"])
     if pub.get("tts", {}).get("output_path"):
         pub["tts"]["output_path"] = _rel_display(pub["tts"]["output_path"])
+    for st in (pub.get("stages") or {}).values():
+        if isinstance(st, dict) and st.get("expected_path"):
+            st["expected_path"] = _rel_display(st["expected_path"])
+    if pub.get("tts") and isinstance(pub["tts"], dict) and pub["tts"].get("expected_venv"):
+        pub["tts"]["expected_venv"] = _rel_display(pub["tts"]["expected_venv"])
     # Never expose internal absolute staging paths
     if pub.get("source", {}).get("input_path") is not None:
         pub["source"]["input_path"] = _rel_display(pub["source"]["input_path"])

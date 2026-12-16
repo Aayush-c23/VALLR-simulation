@@ -507,7 +507,7 @@ def run_job(job_id: str) -> None:
             status = vallr_res.get("status")
 
             if status == "weights_missing":
-                expected_path = vallr_res.get("expected_path", str(config.VALLR_WEIGHTS_EXPECTED))
+                expected_path = vallr_res.get("expected_path", config.VALLR_WEIGHTS_REL)
                 manual_hint = vallr_res.get("manual_hint", "")
                 for st in ("vallr_stage1", "vallr_stage2"):
                     _set_stage(job, st, "weights_missing", latency_ms=0,
@@ -646,7 +646,10 @@ def run_job(job_id: str) -> None:
 
         # ---------------- STEP 5: Chatterbox TTS ----------------
         tts_text = (job["blocks"]["block3"].get("sentence") or block2_sentence or "").strip()
-        if not tts_text:
+        if os.getenv("VALLR_SKIP_TTS", "").lower() in ("1", "true", "yes"):
+            _set_stage(job, "tts", "skipped", latency_ms=0, detail="Skipped in automated test mode (VALLR_SKIP_TTS)")
+            job["tts"] = {"status": "skipped", "note": "Skipped in automated test mode."}
+        elif not tts_text:
             _set_stage(job, "tts", "skipped", latency_ms=0, detail="No sentence to synthesize")
             job["tts"] = {"status": "skipped", "note": "No sentence to synthesize."}
         else:
@@ -676,8 +679,8 @@ def run_job(job_id: str) -> None:
                            manual_hint=f"Create .venv_tts and install chatterbox-tts (see MANUAL_NEXT_STEPS.md)")
                 job["tts"] = {
                     "status": "tts_unavailable",
-                    "expected_venv": str(config.TTS_VENV_DIR),
-                    "manual_hint": f"Install chatterbox: {config.TTS_PYTHON} -m pip install chatterbox-tts soundfile",
+                    "expected_venv": ".venv_tts",
+                    "manual_hint": f"Install chatterbox: {config.TTS_PYTHON_REL} -m pip install chatterbox-tts soundfile",
                     "note": ref_note,
                 }
                 _append_note(job, "TTS unavailable: .venv_tts is missing.")
@@ -931,7 +934,7 @@ def create_fixture_job(voice_source: str = "clone_input", hw_mode: Optional[str]
                 "ctc_steps": 14,
                 "confidence": 0.914,
                 "model_version": "V1",
-                "weights_path": str(config.VALLR_WEIGHTS_EXPECTED),
+                "weights_path": config.VALLR_WEIGHTS_REL,
             },
             "block2": {
                 "status": "done",
