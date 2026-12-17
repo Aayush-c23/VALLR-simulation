@@ -44,7 +44,7 @@ def emit(event: str, data: dict) -> None:
 def _write_result(path: Path, result: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("RESULT " + json.dumps(result, ensure_ascii=False), flush=True)
+    print("RESULT " + json.dumps(result, ensure_ascii=True), flush=True)
 
 
 def _read_video_25fps(video_path: Path):
@@ -195,28 +195,166 @@ def _crop_mouth_sequence(frames_bgr, landmarks, mean_face):
     return np.stack(crops).astype(np.uint8)
 
 
-def _decode_log_probs(log_probs, tokens):
-    import numpy as np
+LOW_CONF_THRESHOLD = 0.80
+BEAM_SIZE = 5
+TOP_K_PER_FRAME = 12
+NBEST_COUNT = 3
 
-    blank = 0
-    eos = len(tokens) - 1
-    ids = []
-    confs = []
-    prev = None
-    for row in log_probs:
-        idx = int(np.argmax(row))
-        if idx != prev and idx not in (blank, eos):
-            tok = tokens[idx]
-            if tok not in ("<unk>", "<blank>", "<eos>"):
-                ids.append(idx)
-                confs.append(float(np.exp(row[idx])))
-        prev = idx
-    text = "".join(tokens[i] for i in ids).replace("▁", " ")
+
+def _clean_token_text(raw: str) -> str:
+    text = raw.replace("▁", " ")
     text = re.sub(r"'(\s)", r"\1", text)
     text = re.sub(r"(\s)'", r"\1", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    confidence = float(np.mean(confs)) if confs else 0.0
-    return text, confidence
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _tokens_to_text(ids, tokens) -> str:
+    return _clean_token_text("".join(tokens[i] for i in ids))
+
+
+def _word_conf_entry(pieces):
+    word = "".join(piece for piece, _ in pieces).strip()
+    word = re.sub(r"^[^A-Za-z0-9']+|[^A-Za-z0-9']+$", "", word)
+    probs = [prob for _, prob in pieces]
+    conf = float(sum(probs) / len(probs)) if probs else 0.0
+    return {"word": word, "confidence": round(conf, 3)}
+
+
+def _logaddexp(a: float, b: float) -> float:
+    import math
+
+    if a <= -1e30:
+        return b
+    if b <= -1e30:
+        return a
+    if a < b:
+        a, b = b, a
+    return a + math.log1p(math.exp(b - a))
+
+
+def _ctc_beam_nbest(masked_lp, tokens, greedy_text, beam_size: int = BEAM_SIZE, top_k: int = TOP_K_PER_FRAME):
+    """CTC prefix beam search for alternative sentence hypotheses."""
+    import numpy as np
+
+    neg_inf = -1e30
+    beams = {(): (0.0, neg_inf)}  # prefix -> (log p ending in blank, log p ending in non-blank)
+    for t in range(masked_lp.shape[0]):
+        row = masked_lp[t]
+        vocab = row.shape[0]
+        k = min(top_k, vocab)
+        if k < vocab:
+            cand_idx = np.argpartition(row, -k)[-k:]
+        else:
+            cand_idx = np.arange(vocab)
+        cand = [(int(i), float(row[i])) for i in cand_idx]
+        if not any(i == 0 for i, _ in cand):
+            cand.append((0, float(row[0])))
+        new_beams = {}
+        for prefix, (p_b, p_nb) in beams.items():
+            p_tot = _logaddexp(p_b, p_nb)
+            last = prefix[-1] if prefix else -1
+            for c, lp_c in cand:
+                if c == 0:
+                    prev = new_beams.get(prefix, (neg_inf, neg_inf))
+                    new_beams[prefix] = (_logaddexp(prev[0], p_tot + lp_c), prev[1])
+                    continue
+                if c == last:
+                    prev = new_beams.get(prefix, (neg_inf, neg_inf))
+                    new_beams[prefix] = (prev[0], _logaddexp(prev[1], p_nb + lp_c))
+                    ext = prefix + (c,)
+                    prev = new_beams.get(ext, (neg_inf, neg_inf))
+                    new_beams[ext] = (prev[0], _logaddexp(prev[1], p_b + lp_c))
+                else:
+                    ext = prefix + (c,)
+                    prev = new_beams.get(ext, (neg_inf, neg_inf))
+                    new_beams[ext] = (prev[0], _logaddexp(prev[1], p_tot + lp_c))
+        ranked = sorted(
+            new_beams.items(),
+            key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
+            reverse=True,
+        )[:beam_size]
+        beams = dict(ranked)
+
+    ranked = sorted(beams.items(), key=lambda kv: _logaddexp(kv[1][0], kv[1][1]), reverse=True)
+    greedy_key = greedy_text.strip().lower()
+    seen = {greedy_key}
+    alternatives = []
+    for prefix, _ in ranked:
+        if not prefix:
+            continue
+        txt = _tokens_to_text(prefix, tokens)
+        key = txt.strip().lower()
+        if not txt or key in seen:
+            continue
+        seen.add(key)
+        alternatives.append(txt)
+        if len(alternatives) >= NBEST_COUNT:
+            break
+    return alternatives
+
+
+def _decode_with_evidence(log_probs, tokens):
+    """Greedy transcript + confidence, raw CTC tokens, word confidences, and beam n-best."""
+    import numpy as np
+
+    lp = np.asarray(log_probs, dtype=np.float32)
+    if lp.ndim != 2 or lp.shape[0] == 0 or lp.shape[1] == 0:
+        return {
+            "text": "",
+            "confidence": 0.0,
+            "raw_tokens": [],
+            "word_confidences": [],
+            "low_confidence_words": [],
+            "nbest": [],
+        }
+    vocab = lp.shape[1]
+    eos = len(tokens) - 1
+    masked = lp.copy()
+    if vocab > 1:
+        masked[:, 1] = -1e9  # <unk>
+    if 0 <= eos < vocab:
+        masked[:, eos] = -1e9
+
+    ids = []
+    probs = []
+    prev = None
+    for row in masked:
+        idx = int(np.argmax(row))
+        if idx != prev and idx != 0:
+            tok = tokens[idx] if idx < len(tokens) else ""
+            if tok not in ("<pad>", "<unk>", "<blank>", "<eos>"):
+                ids.append(idx)
+                probs.append(float(np.exp(row[idx])))
+        prev = idx
+
+    text = _tokens_to_text(ids, tokens)
+    raw_tokens = [tokens[i] for i in ids]
+
+    word_confidences = []
+    current = []
+    for idx, prob in zip(ids, probs):
+        piece = tokens[idx]
+        if piece.startswith("▁") and current:
+            word_confidences.append(_word_conf_entry(current))
+            current = []
+        stripped = piece.replace("▁", "")
+        if stripped:
+            current.append((stripped, prob))
+    if current:
+        word_confidences.append(_word_conf_entry(current))
+    word_confidences = [w for w in word_confidences if w["word"]]
+    low_conf = [w for w in word_confidences if w["confidence"] < LOW_CONF_THRESHOLD]
+
+    nbest = _ctc_beam_nbest(masked, tokens, text)
+    confidence = float(np.mean(probs)) if probs else 0.0
+    return {
+        "text": text,
+        "confidence": confidence,
+        "raw_tokens": raw_tokens,
+        "word_confidences": word_confidences,
+        "low_confidence_words": low_conf,
+        "nbest": nbest,
+    }
 
 
 def _merge_chunk_texts(texts):
@@ -238,6 +376,37 @@ def _merge_chunk_texts(texts):
     return " ".join(words)
 
 
+def _merge_chunk_evidence(results):
+    if len(results) == 1:
+        return results[0]
+    merged_text = _merge_chunk_texts([r["text"] for r in results])
+    raw_tokens = []
+    word_conf = []
+    for r in results:
+        raw_tokens.extend(r.get("raw_tokens", []))
+        word_conf.extend(r.get("word_confidences", []))
+    low_conf = [w for w in word_conf if w["confidence"] < LOW_CONF_THRESHOLD]
+    max_alt = max((len(r.get("nbest", [])) for r in results), default=0)
+    nbest = []
+    seen = {merged_text.strip().lower()}
+    for i in range(min(NBEST_COUNT, max_alt)):
+        parts = [r["nbest"][i] if i < len(r.get("nbest", [])) else r["text"] for r in results]
+        alt = _merge_chunk_texts(parts)
+        key = alt.strip().lower()
+        if alt and key not in seen:
+            seen.add(key)
+            nbest.append(alt)
+    confs = [r.get("confidence", 0.0) for r in results if r.get("confidence", 0.0) > 0]
+    return {
+        "text": merged_text,
+        "confidence": float(sum(confs) / len(confs)) if confs else 0.0,
+        "raw_tokens": raw_tokens,
+        "word_confidences": word_conf,
+        "low_confidence_words": low_conf,
+        "nbest": nbest,
+    }
+
+
 def _run_onnx_chunks(session, crops, tokens):
     import numpy as np
 
@@ -251,18 +420,12 @@ def _run_onnx_chunks(session, crops, tokens):
             if len(chunk) < 5:
                 break
             chunks.append(chunk)
-    texts = []
-    confs = []
+    results = []
     for chunk in chunks:
         x = (chunk.astype(np.float32) / 255.0 - PIXEL_MEAN) / PIXEL_STD
         log_probs = session.run(["log_probs"], {"video": x[None, None]})[0]
-        text, conf = _decode_log_probs(log_probs, tokens)
-        texts.append(text)
-        if conf > 0:
-            confs.append(conf)
-    merged = texts[0] if len(texts) == 1 else _merge_chunk_texts(texts)
-    mean_conf = float(sum(confs) / len(confs)) if confs else 0.0
-    return merged, mean_conf
+        results.append(_decode_with_evidence(log_probs, tokens))
+    return _merge_chunk_evidence(results)
 
 
 def text_to_phonemes(text: str):
@@ -372,6 +535,10 @@ def main() -> int:
                 "phonemes": [],
                 "phoneme_string": "",
                 "oov_words": [],
+                "raw_tokens": [],
+                "nbest": [],
+                "word_confidences": [],
+                "low_confidence_words": [],
                 "model_path": config.display_path(assets["model"]),
                 "device": "cpu",
                 "note": "No face detected in the video frames.",
@@ -393,7 +560,9 @@ def main() -> int:
         session = ort.InferenceSession(str(assets["model"]), sess_options=so, providers=providers)
         device_used = "cuda" if providers[0] == "CUDAExecutionProvider" else "cpu"
 
-        raw_text, confidence = _run_onnx_chunks(session, crops, tokens)
+        evidence = _run_onnx_chunks(session, crops, tokens)
+        raw_text = evidence["text"]
+        confidence = evidence["confidence"]
         stage1_latency = round((time.perf_counter() - stage1_started) * 1000, 1)
         emit("EVENT", {"stage": "vallr_stage1", "status": "done", "latency_ms": stage1_latency})
 
@@ -423,6 +592,10 @@ def main() -> int:
             "phonemes": phonemes,
             "phoneme_string": phoneme_string,
             "oov_words": oov,
+            "raw_tokens": evidence.get("raw_tokens", []),
+            "nbest": evidence.get("nbest", []),
+            "word_confidences": evidence.get("word_confidences", []),
+            "low_confidence_words": evidence.get("low_confidence_words", []),
             "model_path": config.display_path(assets["model"]),
             "device": device_used,
             "note": note,

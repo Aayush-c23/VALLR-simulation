@@ -74,11 +74,21 @@ def main() -> int:
     crop = _read(work / "crop.json") or {}
 
     visual_engine = config.resolve_visual_engine()
+    context_path = None
     if visual_engine == "auto_avsr":
         _run([str(config.MAIN_PYTHON), str(config.WORKERS_DIR / "lipread_worker.py"),
               "--input", norm["silent_path"], "--output", str(work / "lipread.json"),
               "--mode", args.mode], env=env, timeout=600)
         lip = _read(work / "lipread.json") or {}
+        ctx_payload = {
+            "raw_tokens": lip.get("raw_tokens", []),
+            "nbest": lip.get("nbest", []),
+            "low_confidence_words": lip.get("low_confidence_words", []),
+        }
+        if any(ctx_payload.values()):
+            ctx_file = work / "llm_context.json"
+            ctx_file.write_text(json.dumps(ctx_payload, ensure_ascii=False), encoding="utf-8")
+            context_path = ctx_file
         vallr = {
             "status": lip.get("status"),
             "version": "auto_avsr",
@@ -116,9 +126,12 @@ def main() -> int:
     sentence2 = s2.get("sentence", "")
     llm = None
     if sentence2:
-        _run([str(config.MAIN_PYTHON), str(config.WORKERS_DIR / "llm_worker.py"),
-              "--phonemes", phonemes, "--sentence", sentence2,
-              "--output", str(work / "llm.json"), "--mode", args.mode], env=env)
+        llm_cmd = [str(config.MAIN_PYTHON), str(config.WORKERS_DIR / "llm_worker.py"),
+                   "--phonemes", phonemes, "--sentence", sentence2,
+                   "--output", str(work / "llm.json"), "--mode", args.mode]
+        if context_path is not None:
+            llm_cmd += ["--context", str(context_path)]
+        _run(llm_cmd, env=env)
         llm = _read(work / "llm.json") or {}
     refined = (llm or {}).get("refined") or sentence2
     ev = metrics.evaluate(asr.get("text", ""), refined, has_audio=bool(asr.get("has_audio")))

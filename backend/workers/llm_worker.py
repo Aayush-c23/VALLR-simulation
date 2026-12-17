@@ -26,13 +26,27 @@ if str(ROOT) not in sys.path:
 from backend import config, metrics  # noqa: E402
 
 SYSTEM_PROMPT = (
-    "You are a lip-reading post-processor. You receive a decoded ARPAbet phoneme "
-    "sequence (Block 1) and an initial sentence (Block 2) produced by VALLR. "
-    "Correct likely viseme/homophone confusions (p/b/m, t/d/n, f/v, k/g, s/z), "
-    "fix grammar and spacing, and stay strictly faithful to the phoneme stream. "
-    "Do NOT invent unrelated content. Return ONLY strict JSON with the shape: "
+    "You are the final text-correction stage of a visual lip-reading (VSR) pipeline. "
+    "You receive a draft sentence from a visual speech model (often ALL CAPS and unpunctuated), "
+    "a phoneme stream derived from that draft, and optional visual evidence: alternative CTC "
+    "hypotheses, raw CTC tokens, and low-confidence words.\n\n"
+    "Your job: turn the draft into the most plausible fluent English sentence the speaker actually said.\n"
+    "- Fix likely viseme/homophone confusions using sentence CONTEXT. Lip-reading mistakes often look "
+    "semantically absurd: e.g. 'I AM EATING HOST' -> 'I am eating oats.', 'WE NEED TO FIX THE PORK' -> "
+    "'We need to fix the work.' Use the surrounding words to spot and repair such substitutions.\n"
+    "- Make MINIMAL edits: keep every word that already makes sense in context. Never paraphrase, "
+    "summarise, add new content, or reorder clauses. Only replace a word when it is clearly implausible "
+    "in context or the evidence strongly supports one specific correction.\n"
+    "- Convert ALL-CAPS text to normal sentence case (keep 'I', proper nouns, acronyms), fix punctuation, "
+    "contractions and a/an, and correct obvious grammar slips.\n"
+    "- If the draft is already plausible, leave the wording unchanged (only casing/punctuation).\n"
+    "- The alternative hypotheses and raw tokens are NOISY model output; use them only as hints when "
+    "resolving an implausible word.\n"
+    "Return ONLY strict JSON with the shape: "
     '{"refined": "final sentence", "changes": [{"from": "old", "to": "new", "reason": "why"}]}'
 )
+
+ATTEMPT_NOTES: List[str] = []
 
 
 def _extract_json(text: str) -> Optional[dict]:
@@ -55,6 +69,25 @@ def _extract_json(text: str) -> Optional[dict]:
     return None
 
 
+def _guard_minimal_edits(draft: str, refined: str) -> Tuple[bool, str]:
+    """Reject LLM rewrites that drift too far from the visual draft."""
+    draft_words = metrics.normalize_text(draft).split()
+    refined_words = metrics.normalize_text(refined).split()
+    if not refined_words:
+        return False, "empty refined sentence"
+    if not draft_words:
+        return True, ""
+    edits = metrics.levenshtein_distance(draft_words, refined_words)
+    max_edits = min(8, max(2, int(round(0.25 * len(draft_words)))))
+    if edits > max_edits:
+        return False, f"too many word edits ({edits} > {max_edits})"
+    if len(refined_words) > max(len(draft_words) + 4, int(len(draft_words) * 2.5)):
+        return False, "output too long"
+    if len(refined_words) < max(1, int(round(len(draft_words) * 0.4))):
+        return False, "output too short"
+    return True, ""
+
+
 def _normalize_llm_result(data: Optional[dict], sentence: str) -> Optional[Tuple[str, List[dict]]]:
     if not isinstance(data, dict):
         return None
@@ -62,6 +95,9 @@ def _normalize_llm_result(data: Optional[dict], sentence: str) -> Optional[Tuple
     if not isinstance(refined, str) or not refined.strip():
         return None
     refined = refined.strip()
+    ok, _reason = _guard_minimal_edits(sentence, refined)
+    if not ok:
+        return None
     changes = data.get("changes")
     if not isinstance(changes, list) or not changes:
         changes = metrics.diff_changes(sentence, refined)
@@ -81,17 +117,57 @@ def _normalize_llm_result(data: Optional[dict], sentence: str) -> Optional[Tuple
     return refined, changes
 
 
-def _build_user_prompt(phonemes: str, sentence: str) -> str:
-    return (
-        "PHONEMES (ARPAbet, Block 1):\n"
-        f"{phonemes or '(none)'}\n\n"
-        "INITIAL SENTENCE (Block 2):\n"
+def _format_context(context: Optional[dict]) -> str:
+    if not isinstance(context, dict):
+        return ""
+    sections: List[str] = []
+    low = context.get("low_confidence_words") or []
+    if isinstance(low, list) and low:
+        parts = []
+        for item in low[:6]:
+            if isinstance(item, dict):
+                word = str(item.get("word", "")).strip()
+                conf = item.get("confidence")
+                if word:
+                    parts.append(f"{word} ({float(conf):.2f})" if isinstance(conf, (int, float)) else word)
+        if parts:
+            sections.append("LOW-CONFIDENCE WORDS (visual model was unsure): " + ", ".join(parts))
+    nbest = context.get("nbest") or []
+    if isinstance(nbest, list) and nbest:
+        alts = [str(a).strip() for a in nbest[:3] if str(a).strip()]
+        if alts:
+            lines = ["ALTERNATIVE VISUAL CTC HYPOTHESES (noisy, may be wrong):"]
+            lines.extend(f"{i}. {alt}" for i, alt in enumerate(alts, 1))
+            sections.append("\n".join(lines))
+    raw = context.get("raw_tokens")
+    if raw:
+        if isinstance(raw, list):
+            raw_s = " ".join(str(t) for t in raw[:160])
+        else:
+            raw_s = str(raw)[:1200]
+        if raw_s.strip():
+            sections.append("RAW CTC TOKEN STREAM (▁ = word start):\n" + raw_s)
+    return "\n\n".join(sections)
+
+
+def _build_user_prompt(phonemes: str, sentence: str, context: Optional[dict] = None) -> str:
+    prompt = (
+        "DRAFT SENTENCE (Block 2, greedy visual CTC — may contain homophone/viseme errors):\n"
         f"{sentence}\n\n"
-        "Return the refined JSON now."
+        "PHONEMES (ARPAbet derived from the draft; may reflect recognition errors):\n"
+        f"{phonemes or '(none)'}"
     )
+    context_block = _format_context(context)
+    if context_block:
+        prompt += "\n\nVISUAL EVIDENCE (noisy — use only as hints):\n" + context_block
+    prompt += (
+        "\n\nReturn the refined JSON now. Make only the minimal edits needed; "
+        "if the draft is already plausible, keep its words and only fix casing/punctuation."
+    )
+    return prompt
 
 
-def try_openai_api(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
+def try_openai_api(phonemes: str, sentence: str, context: Optional[dict] = None) -> Optional[Dict[str, Any]]:
     cfg = config.llm_config_info()
     if not cfg["api_configured"]:
         return None
@@ -102,7 +178,7 @@ def try_openai_api(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
         "temperature": 0.2,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _build_user_prompt(phonemes, sentence)},
+            {"role": "user", "content": _build_user_prompt(phonemes, sentence, context)},
         ],
     }
     req = urllib.request.Request(
@@ -110,6 +186,12 @@ def try_openai_api(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            # Some OpenAI-compatible gateways (e.g. Groq/Cloudflare) block Python's default UA.
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
             "Authorization": f"Bearer {os.getenv('LLM_API_KEY', '').strip()}",
         },
         method="POST",
@@ -120,6 +202,7 @@ def try_openai_api(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
         content = data["choices"][0]["message"]["content"]
         parsed = _normalize_llm_result(_extract_json(content), sentence)
         if parsed is None:
+            ATTEMPT_NOTES.append("openai_api: response failed JSON/guard validation")
             return None
         refined, changes = parsed
         return {
@@ -128,11 +211,20 @@ def try_openai_api(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
             "backend": "openai_compatible_api",
             "note": f"{cfg['api_model']} via {base}",
         }
-    except Exception:
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            body = ""
+        body = re.sub(r"\s+", " ", body)[:180].strip()
+        ATTEMPT_NOTES.append(f"openai_api: HTTP {exc.code} {body}".strip())
+        return None
+    except Exception as exc:
+        ATTEMPT_NOTES.append(f"openai_api: {type(exc).__name__}: {str(exc)[:160]}")
         return None
 
 
-def try_ollama(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
+def try_ollama(phonemes: str, sentence: str, context: Optional[dict] = None) -> Optional[Dict[str, Any]]:
     cfg = config.llm_config_info()
     host = cfg["ollama_host"].rstrip("/")
     try:
@@ -149,7 +241,7 @@ def try_ollama(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
     prompt = (
         SYSTEM_PROMPT
         + "\n\n"
-        + _build_user_prompt(phonemes, sentence)
+        + _build_user_prompt(phonemes, sentence, context)
     )
     payload = {
         "model": model,
@@ -169,6 +261,7 @@ def try_ollama(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         parsed = _normalize_llm_result(_extract_json(data.get("response", "")), sentence)
         if parsed is None:
+            ATTEMPT_NOTES.append(f"ollama: response failed JSON/guard validation")
             return None
         refined, changes = parsed
         return {
@@ -177,11 +270,12 @@ def try_ollama(phonemes: str, sentence: str) -> Optional[Dict[str, Any]]:
             "backend": f"ollama:{model}",
             "note": f"Local Ollama model {model}",
         }
-    except Exception:
+    except Exception as exc:
+        ATTEMPT_NOTES.append(f"ollama: {type(exc).__name__}: {str(exc)[:140]}")
         return None
 
 
-def try_local_hf(phonemes: str, sentence: str, mode: str) -> Optional[Dict[str, Any]]:
+def try_local_hf(phonemes: str, sentence: str, mode: str, context: Optional[dict] = None) -> Optional[Dict[str, Any]]:
     cfg = config.llm_config_info()
     allow = cfg["allow_cpu_hf_llm"] or (mode == "GPU_FULL" and config.cuda_available())
     if not allow:
@@ -200,14 +294,15 @@ def try_local_hf(phonemes: str, sentence: str, mode: str) -> Optional[Dict[str, 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model.to(device)
         model.eval()
+        user_prompt = _build_user_prompt(phonemes, sentence, context)
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _build_user_prompt(phonemes, sentence)},
+            {"role": "user", "content": user_prompt},
         ]
         try:
             text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         except Exception:
-            text = f"{SYSTEM_PROMPT}\n\n{_build_user_prompt(phonemes, sentence)}"
+            text = f"{SYSTEM_PROMPT}\n\n{user_prompt}"
         inputs = tokenizer(text, return_tensors="pt").to(device)
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=160, do_sample=False)
@@ -215,6 +310,7 @@ def try_local_hf(phonemes: str, sentence: str, mode: str) -> Optional[Dict[str, 
         content = tokenizer.decode(gen, skip_special_tokens=True)
         parsed = _normalize_llm_result(_extract_json(content), sentence)
         if parsed is None:
+            ATTEMPT_NOTES.append("hf_transformers: response failed JSON/guard validation")
             return None
         refined, changes = parsed
         return {
@@ -223,7 +319,8 @@ def try_local_hf(phonemes: str, sentence: str, mode: str) -> Optional[Dict[str, 
             "backend": f"hf_transformers:{model_id}",
             "note": "Local Hugging Face transformers model",
         }
-    except Exception:
+    except Exception as exc:
+        ATTEMPT_NOTES.append(f"hf_transformers: {type(exc).__name__}: {str(exc)[:140]}")
         return None
 
 
@@ -363,11 +460,20 @@ def main() -> int:
     ap.add_argument("--sentence", default="")
     ap.add_argument("--output", required=True)
     ap.add_argument("--mode", default=None)
+    ap.add_argument("--context", default=None, help="optional JSON with nbest / raw_tokens / low-confidence words")
     args = ap.parse_args()
 
     started = time.perf_counter()
     phonemes = args.phonemes or ""
     sentence = (args.sentence or "").strip()
+    context: Optional[dict] = None
+    if args.context:
+        try:
+            loaded = json.loads(Path(args.context).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                context = loaded
+        except Exception:
+            context = None
     mode = config.resolve_hw_mode(args.mode or os.getenv("VALLR_JOB_HW_MODE"))
     cfg = config.llm_config_info()
     manual_hint = (
@@ -391,16 +497,18 @@ def main() -> int:
 
     tried: List[str] = []
     chosen: Optional[Dict[str, Any]] = None
+    ATTEMPT_NOTES.clear()
 
     for name, fn in (
-        ("openai_api", lambda: try_openai_api(phonemes, sentence)),
-        ("ollama", lambda: try_ollama(phonemes, sentence)),
-        ("hf_transformers", lambda: try_local_hf(phonemes, sentence, mode)),
+        ("openai_api", lambda: try_openai_api(phonemes, sentence, context)),
+        ("ollama", lambda: try_ollama(phonemes, sentence, context)),
+        ("hf_transformers", lambda: try_local_hf(phonemes, sentence, mode, context)),
     ):
         tried.append(name)
         try:
             res = fn()
-        except Exception:
+        except Exception as exc:
+            ATTEMPT_NOTES.append(f"{name}: {type(exc).__name__}: {str(exc)[:140]}")
             res = None
         if res:
             chosen = res
@@ -409,6 +517,11 @@ def main() -> int:
     if chosen is None:
         chosen = fallback_cleaner(sentence, phonemes)
         chosen["manual_hint"] = manual_hint
+        if ATTEMPT_NOTES:
+            summary = "; ".join(ATTEMPT_NOTES[:2])
+            if len(summary) > 240:
+                summary = summary[:237] + "..."
+            chosen["note"] = f"Rule-based cleanup (LLM failed: {summary})."
 
     result = {
         "status": "ok",
@@ -417,6 +530,7 @@ def main() -> int:
         "backend": chosen["backend"],
         "note": chosen.get("note", ""),
         "backends_tried": tried,
+        "attempt_notes": list(ATTEMPT_NOTES),
         "is_fallback": chosen["backend"] == "fallback_rule_cleaner",
         "manual_hint": chosen.get("manual_hint", ""),
         "latency_ms": round((time.perf_counter() - started) * 1000, 1),

@@ -482,6 +482,7 @@ def run_job(job_id: str) -> None:
         silent_path = job.get("files", {}).get("silent")
         engine = config.resolve_visual_engine()
         visual_done = False
+        llm_context_path = None
 
         if engine == "auto_avsr" and silent_path and Path(silent_path).is_file():
             lip_out = jdir / "lipread_result.json"
@@ -529,12 +530,28 @@ def run_job(job_id: str) -> None:
                     "weights_path": lip_res.get("model_path"),
                 }
                 b2_note = lip_res.get("note") or "Auto-AVSR LRS3 visual-only CTC (int8 ONNX, greedy decode)."
+                nbest = lip_res.get("nbest", []) or []
+                low_conf = lip_res.get("low_confidence_words", []) or []
                 job["blocks"]["block2"] = {
                     "status": "done",
                     "sentence": text,
                     "mode": "auto_avsr_visual_ctc" if text else "none",
                     "note": b2_note,
+                    "alternatives": nbest,
+                    "low_confidence_words": low_conf,
                 }
+                try:
+                    ctx_payload = {
+                        "raw_tokens": lip_res.get("raw_tokens", []) or [],
+                        "nbest": nbest,
+                        "low_confidence_words": low_conf,
+                    }
+                    if ctx_payload["raw_tokens"] or ctx_payload["nbest"] or ctx_payload["low_confidence_words"]:
+                        ctx_path = jdir / "llm_context.json"
+                        ctx_path.write_text(json.dumps(ctx_payload, ensure_ascii=False), encoding="utf-8")
+                        llm_context_path = str(ctx_path)
+                except Exception:
+                    llm_context_path = None
                 job["vallr_detail"] = {
                     "version": "auto_avsr",
                     "engine": lip_res.get("engine", "auto_avsr_lrs3_visual_int8_onnx"),
@@ -705,23 +722,21 @@ def run_job(job_id: str) -> None:
             _set_stage(job, "llm", "running")
             llm_out = jdir / "llm_result.json"
             t_llm = time.perf_counter()
-            llm_rc, _ = _run_worker_streaming(
-                [
-                    str(config.MAIN_PYTHON),
-                    str(config.WORKERS_DIR / "llm_worker.py"),
-                    "--phonemes",
-                    phoneme_string,
-                    "--sentence",
-                    block2_sentence,
-                    "--output",
-                    str(llm_out),
-                    "--mode",
-                    mode,
-                ],
-                env,
-                job,
-                timeout=180,
-            )
+            llm_cmd = [
+                str(config.MAIN_PYTHON),
+                str(config.WORKERS_DIR / "llm_worker.py"),
+                "--phonemes",
+                phoneme_string,
+                "--sentence",
+                block2_sentence,
+                "--output",
+                str(llm_out),
+                "--mode",
+                mode,
+            ]
+            if llm_context_path:
+                llm_cmd += ["--context", llm_context_path]
+            llm_rc, _ = _run_worker_streaming(llm_cmd, env, job, timeout=180)
             llm_res = _read_result(llm_out) or {}
             llm_latency = round((time.perf_counter() - t_llm) * 1000, 1)
             timings["llm_ms"] = llm_latency
@@ -737,6 +752,7 @@ def run_job(job_id: str) -> None:
                 job["llm_detail"] = {
                     "backend": llm_res.get("backend"),
                     "backends_tried": llm_res.get("backends_tried", []),
+                    "attempt_notes": llm_res.get("attempt_notes", []),
                     "is_fallback": llm_res.get("is_fallback", False),
                     "manual_hint": llm_res.get("manual_hint", ""),
                 }
