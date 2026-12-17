@@ -12,7 +12,7 @@ _SPACE_RE = re.compile(r"\s+")
 def normalize_text(text: Optional[str]) -> str:
     if not text:
         return ""
-    t = text.lower().replace("’", "'")
+    t = text.lower().replace("’", "'").replace("'", "")
     t = _PUNCT_RE.sub(" ", t)
     return _SPACE_RE.sub(" ", t).strip()
 

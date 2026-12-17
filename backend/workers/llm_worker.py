@@ -281,6 +281,17 @@ _CONTRACTIONS = {
 
 _VOWEL_SOUND_EXCEPTIONS = {"university", "unicorn", "uniform", "union", "unit", "user", "useful", "one", "once", "european", "ukulele"}
 
+_PROPER_CASE = {
+    "american": "American",
+    "americans": "Americans",
+    "democrats": "Democrats",
+    "republicans": "Republicans",
+    "congress": "Congress",
+    "thanksgiving": "Thanksgiving",
+    "christmas": "Christmas",
+    "washington": "Washington",
+}
+
 
 def fallback_cleaner(sentence: str, phonemes: str) -> Dict[str, Any]:
     original = (sentence or "").strip()
@@ -288,6 +299,10 @@ def fallback_cleaner(sentence: str, phonemes: str) -> Dict[str, Any]:
         return {"refined": "", "changes": [], "backend": "fallback_rule_cleaner", "note": "Empty input sentence."}
 
     text = re.sub(r"\s+", " ", original).strip()
+    letters = [c for c in text if c.isalpha()]
+    if letters and sum(1 for c in letters if c.isupper()) / len(letters) > 0.85:
+        text = text.lower()
+        text = re.sub(r"\bi\b", "I", text)
     text = re.sub(r"\s+([,.!?;:])", r"\1", text)
 
     tokens = text.split(" ")
@@ -330,6 +345,8 @@ def fallback_cleaner(sentence: str, phonemes: str) -> Dict[str, Any]:
         refined = refined[0].upper() + refined[1:]
     if refined and refined[-1] not in ".!?":
         refined += "."
+    for lower_word, proper_word in _PROPER_CASE.items():
+        refined = re.sub(rf"\b{lower_word}\b", proper_word, refined)
 
     changes = metrics.diff_changes(original, refined)
     return {

@@ -38,6 +38,19 @@ VALLR_WEIGHTS_EXPECTED = VALLR_WEIGHTS_DIR / VALLR_WEIGHTS_FILENAME
 VALLR_WEIGHTS_REL = "weights/vallr/vallr_pretrained.pth"
 STAGE2_DIR_REL = "weights/vallr/stage2_llm"
 
+# Working sentence-level visual-only engine (Auto-AVSR LRS3 visual, int8 ONNX).
+AUTOAVSR_DIR = WEIGHTS_DIR / "autoavsr"
+AUTOAVSR_DIR_REL = "weights/autoavsr"
+AUTOAVSR_MODEL_FILENAME = "lipread_ctc.int8.onnx"
+AUTOAVSR_TOKENS_FILENAME = "tokens.json"
+AUTOAVSR_MEANFACE_FILENAME = "20words_mean_face.npy"
+AUTOAVSR_MODEL_REL = f"{AUTOAVSR_DIR_REL}/{AUTOAVSR_MODEL_FILENAME}"
+AUTOAVSR_REPO_URL = "https://huggingface.co/eschmechel/auto-avsr-lrs3-vsr-int8-onnx"
+AUTOAVSR_MEANFACE_URL = (
+    "https://raw.githubusercontent.com/mpc001/auto_avsr/main/"
+    "preparation/detectors/mediapipe/20words_mean_face.npy"
+)
+
 
 def display_path(p: Any) -> str:
     """Portable display path: project-relative POSIX when inside the repo."""
@@ -221,6 +234,50 @@ def find_stage2_dir() -> Optional[Path]:
     return None
 
 
+def find_autoavsr_assets() -> Dict[str, Any]:
+    """Locate the Auto-AVSR LRS3 visual ONNX model + tokens + mean-face reference."""
+    explicit = os.getenv("VALLR_AUTOAVSR_DIR")
+    if explicit:
+        base = Path(explicit)
+        if not base.is_absolute():
+            base = ROOT / base
+    else:
+        base = AUTOAVSR_DIR
+    model = base / AUTOAVSR_MODEL_FILENAME
+    tokens = base / AUTOAVSR_TOKENS_FILENAME
+    meanface = base / AUTOAVSR_MEANFACE_FILENAME
+    present = model.is_file() and tokens.is_file() and meanface.is_file()
+    return {
+        "present": present,
+        "dir": base,
+        "model": model,
+        "tokens": tokens,
+        "meanface": meanface,
+        "missing": [
+            name
+            for name, p in (
+                (AUTOAVSR_MODEL_FILENAME, model),
+                (AUTOAVSR_TOKENS_FILENAME, tokens),
+                (AUTOAVSR_MEANFACE_FILENAME, meanface),
+            )
+            if not p.is_file()
+        ],
+    }
+
+
+def resolve_visual_engine() -> str:
+    """'auto_avsr' when the working ONNX engine is installed, else 'vallr'.
+
+    VALLR_VISUAL_ENGINE=vallr forces the original VALLR checkpoint path.
+    """
+    choice = os.getenv("VALLR_VISUAL_ENGINE", "auto").strip().lower()
+    if choice == "vallr":
+        return "vallr"
+    if find_autoavsr_assets()["present"]:
+        return "auto_avsr"
+    return "vallr"
+
+
 def tts_venv_status() -> Dict[str, Any]:
     python_exists = TTS_PYTHON.is_file()
     chatterbox_dir = None
@@ -295,10 +352,30 @@ def asset_status() -> Dict[str, Any]:
     weights = find_vallr_weights()
     stage2 = find_stage2_dir()
     tts = tts_venv_status()
+    autoavsr = find_autoavsr_assets()
     main_site = None
     if os.name == "nt":
         main_site = MAIN_VENV_DIR / "Lib" / "site-packages"
     return {
+        "visual_engine": resolve_visual_engine(),
+        "auto_avsr": {
+            "present": autoavsr["present"],
+            "path": display_path(autoavsr["model"]) if autoavsr["present"] else None,
+            "expected_path": AUTOAVSR_MODEL_REL,
+            "expected_paths": [
+                AUTOAVSR_MODEL_REL,
+                f"{AUTOAVSR_DIR_REL}/{AUTOAVSR_TOKENS_FILENAME}",
+                f"{AUTOAVSR_DIR_REL}/{AUTOAVSR_MEANFACE_FILENAME}",
+            ],
+            "missing": autoavsr["missing"],
+            "download_url": AUTOAVSR_REPO_URL,
+            "license": "LRS3 / TED research-only, non-commercial (Auto-AVSR LRS3_V_WER19.1 derivative)",
+            "manual_hint": (
+                "Download lipread_ctc.int8.onnx + tokens.json from "
+                f"{AUTOAVSR_REPO_URL} and 20words_mean_face.npy from the auto_avsr "
+                f"repository into {AUTOAVSR_DIR_REL}/, or run scripts/download_weights.py"
+            ),
+        },
         "vallr": {
             "present": weights is not None,
             "path": display_path(weights) if weights else None,

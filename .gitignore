@@ -18,6 +18,8 @@ weights/**/*.pth
 weights/**/*.pt
 weights/**/*.safetensors
 weights/**/*.bin
+weights/**/*.onnx
+weights/autoavsr/
 weights/stage2_llm/
 
 # third-party VALLR repo is cloned by setup (see README_SETUP.md)

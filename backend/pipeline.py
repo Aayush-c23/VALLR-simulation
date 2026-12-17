@@ -477,14 +477,123 @@ def run_job(job_id: str) -> None:
         else:
             _set_stage(job, "asr", "done", latency_ms=0, detail="No audio track — comparison skipped")
 
-        # ---------------- STEP 2 & 3: VALLR Stage 1 + Stage 2 ----------------
+        # ---------------- STEP 2 & 3: visual speech CTC + sentence decoding ----------------
         face_crop = job.get("files", {}).get("face_crop")
-        if not face_crop or not Path(face_crop).is_file():
+        silent_path = job.get("files", {}).get("silent")
+        engine = config.resolve_visual_engine()
+        visual_done = False
+
+        if engine == "auto_avsr" and silent_path and Path(silent_path).is_file():
+            lip_out = jdir / "lipread_result.json"
+            _set_stage(job, "vallr_stage1", "running")
+            t_lip = time.perf_counter()
+            rc, lines = _run_worker_streaming(
+                [
+                    str(config.MAIN_PYTHON),
+                    str(config.WORKERS_DIR / "lipread_worker.py"),
+                    "--input",
+                    silent_path,
+                    "--output",
+                    str(lip_out),
+                    "--mode",
+                    mode,
+                ],
+                env,
+                job,
+                timeout=600,
+            )
+            lip_res = _read_result(lip_out) or {}
+            lip_latency = round((time.perf_counter() - t_lip) * 1000, 1)
+            timings["vallr_total_ms"] = lip_latency
+            status = lip_res.get("status")
+
+            if status == "ok":
+                visual_done = True
+                text = lip_res.get("text", "")
+                phonemes = lip_res.get("phonemes", [])
+                confidence = lip_res.get("confidence") or 0.0
+                l1 = lip_res.get("stage1_latency_ms") or lip_latency
+                l2 = lip_res.get("stage2_latency_ms") or 0
+                timings["vallr_stage1_ms"] = l1
+                timings["vallr_stage2_ms"] = l2
+                job["blocks"]["block1"] = {
+                    "status": "done",
+                    "phonemes": phonemes,
+                    "phoneme_string": lip_res.get("phoneme_string", ""),
+                    "frame_count": lip_res.get("frames", 0),
+                    "processed_frames": lip_res.get("processed_frames", 0),
+                    "ctc_steps": lip_res.get("ctc_steps", 0),
+                    "confidence": confidence,
+                    "model_version": "AUTO-AVSR",
+                    "engine_label": lip_res.get("engine_label", "AUTO-AVSR INT8"),
+                    "weights_path": lip_res.get("model_path"),
+                }
+                b2_note = lip_res.get("note") or "Auto-AVSR LRS3 visual-only CTC (int8 ONNX, greedy decode)."
+                job["blocks"]["block2"] = {
+                    "status": "done",
+                    "sentence": text,
+                    "mode": "auto_avsr_visual_ctc" if text else "none",
+                    "note": b2_note,
+                }
+                job["vallr_detail"] = {
+                    "version": "auto_avsr",
+                    "engine": lip_res.get("engine", "auto_avsr_lrs3_visual_int8_onnx"),
+                    "engine_label": lip_res.get("engine_label", "AUTO-AVSR INT8"),
+                    "device": lip_res.get("device", "cpu"),
+                    "device_type": lip_res.get("device", "cpu"),
+                    "weights_path": lip_res.get("model_path"),
+                    "stage2_mode": "auto_avsr_visual_ctc",
+                }
+                _set_stage(
+                    job,
+                    "vallr_stage1",
+                    "done",
+                    latency_ms=l1,
+                    detail=(
+                        f"Auto-AVSR visual CTC · {lip_res.get('processed_frames', 0)} frames "
+                        f"({lip_res.get('face_detected_frames', 0)} face-detected) · "
+                        f"conf {confidence * 100:.1f}%"
+                    ),
+                )
+                _set_stage(
+                    job,
+                    "vallr_stage2",
+                    "done",
+                    latency_ms=l2,
+                    mode="auto_avsr_visual_ctc" if text else "none",
+                    detail=(
+                        f"Greedy CTC decode · {len(text.split())} words · {l2} ms"
+                        if text
+                        else b2_note
+                    ),
+                )
+                if lip_res.get("note"):
+                    _append_note(job, lip_res.get("note"))
+                _append_note(
+                    job,
+                    "Visual engine: Auto-AVSR LRS3 visual CTC (int8 ONNX). "
+                    "Original VALLR checkpoint kept as fallback.",
+                )
+            elif status == "weights_missing":
+                _append_note(job, "Auto-AVSR assets missing — falling back to the VALLR checkpoint.")
+                _set_stage(job, "vallr_stage1", "pending", latency_ms=0, detail="")
+                _set_stage(job, "vallr_stage2", "pending", latency_ms=0, detail="")
+            else:
+                err = lip_res.get("error") or "; ".join(lines[-4:]) or f"worker rc={rc}"
+                _set_stage(job, "vallr_stage1", "error", latency_ms=lip_latency, detail=err)
+                _set_stage(job, "vallr_stage2", "error", latency_ms=0, detail="Visual CTC did not complete")
+                job["blocks"]["block1"]["status"] = "error"
+                job["blocks"]["block2"]["status"] = "error"
+                _append_note(job, f"Auto-AVSR worker error: {err}")
+                visual_done = True
+            del lip_res
+
+        if not visual_done and (not face_crop or not Path(face_crop).is_file()):
             _set_stage(job, "vallr_stage1", "skipped", detail="Face crop unavailable")
             _set_stage(job, "vallr_stage2", "skipped", detail="Face crop unavailable")
             job["blocks"]["block1"]["status"] = "skipped"
             job["blocks"]["block2"]["status"] = "skipped"
-        else:
+        elif not visual_done:
             vallr_out = jdir / "vallr_result.json"
             _set_stage(job, "vallr_stage1", "running")
             t_v = time.perf_counter()
@@ -528,6 +637,7 @@ def run_job(job_id: str) -> None:
                     "ctc_steps": s1.get("ctc_steps", 0),
                     "confidence": s1.get("confidence"),
                     "model_version": s1.get("model_version"),
+                    "engine_label": f"VALLR {s1.get('model_version', 'V1')}",
                     "weights_path": s1.get("weights_path"),
                 }
                 job["blocks"]["block2"] = {
@@ -538,6 +648,7 @@ def run_job(job_id: str) -> None:
                 }
                 job["vallr_detail"] = {
                     "version": vallr_res.get("version"),
+                    "engine": "vallr",
                     "device": vallr_res.get("device"),
                     "device_type": vallr_res.get("device_type"),
                     "weights_path": vallr_res.get("weights_path"),
@@ -890,8 +1001,8 @@ def create_fixture_job(voice_source: str = "clone_input", hw_mode: Optional[str]
             "crop": _stage("done", latency_ms=412.0, detail="Fixture preview · 224x224 face + mouth ROI"),
             "asr": _stage("done", latency_ms=120.0, detail="Fixture preview · faster-whisper tiny.en"),
             "vallr_stage1": _stage("done", latency_ms=2380.0,
-                                   detail="Fixture preview · 6 phonemes · conf 91.4%"),
-            "vallr_stage2": _stage("done", latency_ms=48.0, detail="Fixture preview · dictionary_fallback"),
+                                   detail="Fixture preview · Auto-AVSR visual CTC · conf 91.4%"),
+            "vallr_stage2": _stage("done", latency_ms=48.0, detail="Fixture preview · greedy CTC decode"),
             "llm": _stage("done", latency_ms=64.0, backend="fixture_preview",
                           detail="fixture_preview · rule cleaner"),
             "tts": _stage("done", latency_ms=1830.0, detail="fixture preview · Chatterbox sample"),
@@ -927,19 +1038,26 @@ def create_fixture_job(voice_source: str = "clone_input", hw_mode: Optional[str]
         "blocks": {
             "block1": {
                 "status": "done",
-                "phonemes": ["HH", "EH", "L", "OW", "W", "ER", "L", "D"],
-                "phoneme_string": "HH EH L OW W ER L D",
+                "phonemes": [
+                    "HH", "EH", "L", "OW", "W", "ER", "L", "D", "DH", "IH", "S",
+                    "IH", "Z", "AH", "L", "AY", "V", "L", "IH", "P", "R", "IY",
+                    "D", "IH", "NG", "D", "EH", "M", "OW",
+                ],
+                "phoneme_string": (
+                    "HH EH L OW W ER L D DH IH S IH Z AH L AY V L IH P R IY D IH NG D EH M OW"
+                ),
                 "frame_count": 42,
-                "processed_frames": 16,
-                "ctc_steps": 14,
+                "processed_frames": 42,
+                "ctc_steps": 42,
                 "confidence": 0.914,
-                "model_version": "V1",
-                "weights_path": config.VALLR_WEIGHTS_REL,
+                "model_version": "AUTO-AVSR",
+                "engine_label": "AUTO-AVSR INT8",
+                "weights_path": config.AUTOAVSR_MODEL_REL,
             },
             "block2": {
                 "status": "done",
                 "sentence": block2_sentence,
-                "mode": "dictionary_fallback",
+                "mode": "auto_avsr_visual_ctc",
                 "note": "Fixture preview.",
             },
             "block3": {
@@ -955,6 +1073,15 @@ def create_fixture_job(voice_source: str = "clone_input", hw_mode: Optional[str]
             },
         },
         "llm_detail": {"backend": "fixture_preview", "backends_tried": [], "is_fallback": True},
+        "vallr_detail": {
+            "version": "auto_avsr",
+            "engine": "auto_avsr_lrs3_visual_int8_onnx",
+            "engine_label": "AUTO-AVSR INT8",
+            "device": "cpu",
+            "device_type": "cpu",
+            "weights_path": config.AUTOAVSR_MODEL_REL,
+            "stage2_mode": "auto_avsr_visual_ctc",
+        },
         "tts": {
             "status": "ok",
             "output_path": str(recreated),

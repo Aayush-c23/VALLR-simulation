@@ -134,7 +134,7 @@ def main() -> int:
         segments, info = model.transcribe(
             str(audio_path),
             language="en",
-            beam_size=1,
+            beam_size=5,
             vad_filter=False,
             condition_on_previous_text=False,
         )
