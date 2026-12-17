@@ -22,8 +22,9 @@ if str(ROOT) not in sys.path:
 
 from backend import config, media_utils, metrics, pipeline  # noqa: E402
 
-SAMPLE_WITH_AUDIO = ROOT / "samples" / "sample_demo_a.mp4"
-SAMPLE_SILENT = ROOT / "samples" / "sample_demo_c_silent.mp4"
+SAMPLE_WITH_AUDIO = ROOT / "samples" / "sample_good_news.mp4"
+SAMPLE_SILENT = ROOT / "samples" / "sample_silent.mp4"
+SAMPLE_SHORT_SPEECH = ROOT / "samples" / "sample_families_challenges.mp4"
 
 
 @pytest.fixture(scope="module")
@@ -34,6 +35,7 @@ def tmp_video_dir(tmp_path_factory):
 def test_samples_exist():
     assert SAMPLE_WITH_AUDIO.is_file(), "sample clip missing"
     assert SAMPLE_SILENT.is_file(), "silent sample clip missing"
+    assert SAMPLE_SHORT_SPEECH.is_file(), "short speech sample clip missing"
 
 
 def test_ffmpeg_normalize_and_strict_audio_strip(tmp_video_dir):
@@ -126,6 +128,7 @@ def test_crop_worker_on_short_clip(tmp_video_dir):
     assert Path(res["face_crop_path"]).is_file()
     # MediaPipe should be used; fallback is allowed only if the library is missing
     assert res["face_detector"] in ("mediapipe.face_mesh", "center_crop_fallback")
+    assert res["face_detected_frames"] > 0, "expected a detectable face in the real talking-head sample"
     meta_mouth = media_utils.probe(res["mouth_roi_path"])
     assert meta_mouth["fps"] == 25.0
     assert meta_mouth["audio_streams"] == 0
@@ -207,6 +210,8 @@ def test_fastapi_health_frontend_and_fixture():
     assert "hardware" in health and "assets" in health
     assert health["assets"]["ffmpeg"]["version"]
     assert "llm_backends" in health
+    assert "auto_avsr" in health["assets"]
+    assert health["assets"]["visual_engine"] in ("auto_avsr", "vallr")
 
     r = client.get("/")
     assert r.status_code == 200
@@ -268,15 +273,17 @@ def test_api_process_missing_weights_structured():
     prev_mode = os.environ.get("VALLR_HW_MODE")
     prev_skip = os.environ.get("VALLR_SKIP_TTS")
     prev_weights = os.environ.get("VALLR_VALLR_WEIGHTS")
+    prev_autoavsr = os.environ.get("VALLR_AUTOAVSR_DIR")
     os.environ["VALLR_HW_MODE"] = "LAPTOP_CPU"
     os.environ["VALLR_SKIP_TTS"] = "1"
-    # Force the missing-weights path so this laptop-safe test never runs heavy inference
+    # Force the missing-weights path (both engines) so this laptop-safe test never runs heavy inference
     os.environ["VALLR_VALLR_WEIGHTS"] = str(ROOT / "weights" / "vallr" / "__missing_for_test__.pth")
+    os.environ["VALLR_AUTOAVSR_DIR"] = str(ROOT / "weights" / "autoavsr" / "__missing_for_test__")
     try:
         client = TestClient(app)
         r = client.post(
             "/api/process",
-            data={"sample_id": "sample_demo_c_silent", "voice_source": "default", "hw_mode": "LAPTOP_CPU"},
+            data={"sample_id": "sample_silent", "voice_source": "default", "hw_mode": "LAPTOP_CPU"},
         )
         assert r.status_code == 200, r.text
         job_id = r.json()["job_id"]
@@ -318,3 +325,38 @@ def test_api_process_missing_weights_structured():
             os.environ.pop("VALLR_VALLR_WEIGHTS", None)
         else:
             os.environ["VALLR_VALLR_WEIGHTS"] = prev_weights
+        if prev_autoavsr is None:
+            os.environ.pop("VALLR_AUTOAVSR_DIR", None)
+        else:
+            os.environ["VALLR_AUTOAVSR_DIR"] = prev_autoavsr
+
+
+def test_autoavsr_worker_real_clip(tmp_path):
+    """The working Auto-AVSR ONNX worker should lip-read a frontal speech sample."""
+    if not config.find_autoavsr_assets()["present"]:
+        pytest.skip("Auto-AVSR ONNX assets not installed")
+    out = tmp_path / "lipread.json"
+    proc = subprocess.run(
+        [
+            str(config.MAIN_PYTHON),
+            str(config.WORKERS_DIR / "lipread_worker.py"),
+            "--input",
+            str(SAMPLE_SHORT_SPEECH),
+            "--output",
+            str(out),
+            "--mode",
+            "LAPTOP_CPU",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=config.worker_env("LAPTOP_CPU"),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["status"] == "ok", res
+    assert res["face_detected_frames"] > 0
+    assert res["text"]
+    assert "FAMILIES" in res["text"] or "CHALLENGES" in res["text"]
+    assert len(res["phonemes"]) > 10
+    assert res["confidence"] > 0.3
