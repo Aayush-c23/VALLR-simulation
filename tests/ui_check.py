@@ -47,6 +47,18 @@ def wait_health(page) -> None:
     )
 
 
+def quiet_media(page) -> None:
+    """Stop preview media before navigating so the browser does not abort in-flight video fetches."""
+    try:
+        page.evaluate(
+            "() => { document.querySelectorAll('video, audio').forEach((v) => { "
+            "try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }); }"
+        )
+        page.wait_for_timeout(120)
+    except Exception:
+        pass
+
+
 def main() -> int:
     errors: list[str] = []
     console_errors: list[str] = []
@@ -77,7 +89,16 @@ def main() -> int:
             else None,
         )
         page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
-        page.on("requestfailed", lambda req: errors.append(f"requestfailed: {req.url} {req.failure}"))
+
+        def on_request_failed(req):
+            failure = req.failure or ""
+            # Media preview elements are deliberately cleared between test navigations;
+            # the resulting ERR_ABORTED on /media/ or /samples-media/ is not an app error.
+            if failure == "net::ERR_ABORTED" and ("/samples-media/" in req.url or "/media/" in req.url):
+                return
+            errors.append(f"requestfailed: {req.url} {failure}")
+
+        page.on("requestfailed", on_request_failed)
 
         # ---------------- Empty state (desktop 1440x900) ----------------
         page.goto(BASE + "/", wait_until="domcontentloaded")
@@ -125,6 +146,7 @@ def main() -> int:
         page.screenshot(path=str(OUT / "ui_preview_empty_mobile.png"), full_page=True)
 
         # ---------------- Populated fixture (desktop 1440x900) ----------------
+        quiet_media(page)
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(BASE + "/?fixture=1", wait_until="domcontentloaded")
         wait_health(page)
@@ -200,6 +222,7 @@ def main() -> int:
         page.screenshot(path=str(OUT / "ui_preview_populated_mobile.png"), full_page=True)
 
         # ---------------- Live job via sample clip button (real backend pipeline) ----------------
+        quiet_media(page)
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(BASE + "/", wait_until="domcontentloaded")
         wait_health(page)
@@ -221,6 +244,32 @@ def main() -> int:
         assert "0 Audio Streams" in page.locator("#strip-badge").inner_text()
         assert page.locator("#footer-job-id").inner_text().startswith("job_")
         page.screenshot(path=str(OUT / "desktop_live_job.png"), full_page=True)
+
+        # ---------------- Live accuracy check on a real speech sample ----------------
+        quiet_media(page)
+        page.goto(BASE + "/", wait_until="domcontentloaded")
+        wait_health(page)
+        page.wait_for_selector(".sample-btn", timeout=15000)
+        speech_btn = page.locator(".sample-btn", has_text="Good News")
+        if speech_btn.count() == 0:
+            speech_btn = page.locator(".sample-btn").filter(has_not_text="Silent")
+        speech_btn.first.click()
+        page.wait_for_function(
+            "['COMPLETED','PARTIAL','ERROR'].some(s => document.querySelector('#pipeline-status-pill').textContent.includes(s))",
+            timeout=240000,
+        )
+        page.wait_for_timeout(600)
+        status_text = page.locator("#pipeline-status-pill").inner_text()
+        print("LIVE_SPEECH_STATUS", status_text)
+        assert "ERROR" not in status_text, status_text
+        wer_text = page.locator("#wer-value").inner_text().strip().replace("%", "")
+        match_text = page.locator("#match-status").inner_text().strip()
+        print("LIVE_SPEECH_WER", wer_text, "MATCH", match_text)
+        assert wer_text and float(wer_text) <= 15.0, f"live speech WER too high: {wer_text}%"
+        assert match_text in ("PERFECT MATCH", "HIGH ACCURACY"), match_text
+        assert page.locator(".phoneme-chip").count() >= 15
+        assert page.locator("#block2-badge").inner_text().strip() == "AUTO-AVSR CTC"
+        page.screenshot(path=str(OUT / "ui_preview_live_speech.png"), full_page=True)
 
         ctx.close()
         browser.close()

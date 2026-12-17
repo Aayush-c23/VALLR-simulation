@@ -77,6 +77,7 @@ function cacheEls() {
     confFill: $('conf-fill'),
     confValue: $('conf-value'),
     b1Frames: $('b1-frames'),
+    b1Processed: $('b1-processed'),
     b1Steps: $('b1-steps'),
     block2Badge: $('block2-badge'),
     block2Body: $('block2-body'),
@@ -644,6 +645,7 @@ function resetBlock1Stats() {
   els.confFill.style.width = '0%';
   els.confValue.textContent = '—';
   els.b1Frames.textContent = '—';
+  if (els.b1Processed) els.b1Processed.textContent = '—';
   els.b1Steps.textContent = '—';
 }
 
@@ -725,7 +727,8 @@ function renderBlock1(job) {
     return;
   }
   if (b1.status === 'done') {
-    setBlockBadge(els.block1Badge, `VALLR ${b1.model_version || 'V1'}`, 'done');
+    const engineLabel = b1.engine_label || (b1.model_version ? `VALLR ${b1.model_version}` : 'VALLR V1');
+    setBlockBadge(els.block1Badge, engineLabel, 'done');
     if (Array.isArray(b1.phonemes) && b1.phonemes.length) {
       const seq = el('div', 'phoneme-seq');
       b1.phonemes.forEach((p) => seq.appendChild(el('span', 'phoneme-chip', String(p))));
@@ -738,6 +741,7 @@ function renderBlock1(job) {
     els.confFill.style.width = conf != null ? `${conf}%` : '0%';
     els.confValue.textContent = conf != null ? `${conf.toFixed(1)}%` : '—';
     els.b1Frames.textContent = b1.frame_count != null ? String(b1.frame_count) : '—';
+    if (els.b1Processed) els.b1Processed.textContent = b1.processed_frames != null ? String(b1.processed_frames) : '—';
     els.b1Steps.textContent = b1.ctc_steps != null ? String(b1.ctc_steps) : '—';
     return;
   }
@@ -804,8 +808,13 @@ function renderBlock2(job) {
     return;
   }
   if (b2.status === 'done') {
-    const isFallback = b2.mode === 'dictionary_fallback';
-    setBlockBadge(els.block2Badge, isFallback ? 'CMUDICT FALLBACK' : 'VALLR STAGE 2', isFallback ? 'warn' : 'done');
+    const mode = b2.mode || '';
+    if (mode === 'auto_avsr_visual_ctc') {
+      setBlockBadge(els.block2Badge, 'AUTO-AVSR CTC', 'done');
+    } else {
+      const isFallback = mode === 'dictionary_fallback';
+      setBlockBadge(els.block2Badge, isFallback ? 'CMUDICT FALLBACK' : 'VALLR STAGE 2', isFallback ? 'warn' : 'done');
+    }
     if (b2.sentence) {
       body.appendChild(el('p', 'sentence-quote', b2.sentence));
     } else {
@@ -1267,8 +1276,11 @@ function renderJob(job) {
   if (job.blocks) {
     const b1 = job.blocks.block1 || {};
     const b2 = job.blocks.block2 || {};
-    els.blocksMeta.textContent =
-      `VALLR ${b1.model_version || 'V1'} · Stage 2: ${(b2.mode || '—').replace(/_/g, ' ')}`;
+    const detail = job.vallr_detail || {};
+    const engineName = detail.version === 'auto_avsr'
+      ? 'AUTO-AVSR LRS3 · INT8 ONNX'
+      : `VALLR ${b1.model_version || 'V1'}`;
+    els.blocksMeta.textContent = `${engineName} · ${(b2.mode || '—').replace(/_/g, ' ')}`;
   } else {
     els.blocksMeta.textContent = 'Phonemes → Initial Sentence → Refined Sentence';
   }
