@@ -1,21 +1,29 @@
 # VALLR Visual Speech Recognition & Voice Recreation Demo
 
-An end-to-end local demo for English **visual speech recognition (lip-reading)** using the
-**MarshallT-99/VALLR** backbone, plus zero-shot voice recreation with **resemble-ai/chatterbox** and
-ground-truth evaluation with **faster-whisper**.
+An end-to-end local demo for English **visual speech recognition (lip-reading)** using a working
+sentence-level visual CTC engine (**Auto-AVSR LRS3 visual, int8 ONNX**) with the original
+**MarshallT-99/VALLR** checkpoint kept as a fallback, plus zero-shot voice recreation with
+**resemble-ai/chatterbox** and ground-truth evaluation with **faster-whisper**.
 
-The app runs a single FastAPI server that serves a dark-mode single-page frontend and orchestrates
-five isolated worker subprocesses:
+> Why Auto-AVSR by default? The public VALLR checkpoint is word-level with only 8 CTC steps per
+> 16-frame input (upstream issues #2, #3) and a reproduction on real LRS3 clips reports ~97%
+> phoneme error (upstream issue #5). We reproduced the same near-random phonemes. The VALLR worker
+> remains fully wired (`VALLR_VISUAL_ENGINE=vallr` forces it); Auto-AVSR becomes the active engine
+> whenever its ONNX assets are present in `weights/autoavsr/`.
+
+The app runs a single FastAPI server that serves a warm neo-brutalist editorial single-page
+frontend and orchestrates isolated worker subprocesses:
 
 ```
 video ──► normalize (25 fps H.264) ──► audio.wav (16 kHz mono, kept for ASR + voice clone)
                                      └► silent.mp4 (ffmpeg -an, ffprobe-verified 0 audio streams)
-silent.mp4 ──► crop_worker.py (MediaPipe FaceMesh: face_crop.mp4 + mouth_roi.mp4)
-face_crop.mp4 ──► vallr_worker.py
-                    ├─ Block 1: Stage 1 VALLR VideoMAE + CTC → ARPAbet phonemes
-                    └─ Block 2: Stage 2 phoneme→sentence LLM (or CMUdict fallback)
+silent.mp4 ──► crop_worker.py (MediaPipe FaceMesh: face_crop.mp4 + mouth_roi.mp4 preview)
+silent.mp4 ──► lipread_worker.py  (Auto-AVSR LRS3 int8 ONNX, primary visual engine)
+                 ├─ Block 1: ARPAbet phonemes derived from the recognised words
+                 └─ Block 2: raw sentence from greedy CTC decode
+face_crop.mp4 ─► vallr_worker.py  (fallback when Auto-AVSR assets are missing / forced)
 Block 1 + 2 ──► llm_worker.py ──► Block 3 refined sentence + word-level change list
-audio.wav  ──► asr_worker.py (faster-whisper) ──► ground-truth transcript (WER / CER computed)
+audio.wav  ──► asr_worker.py (faster-whisper, beam 5) ──► ground-truth transcript (WER / CER)
 Block 3 ──► tts_worker.py (isolated .venv_tts, Chatterbox) ──► recreated.wav
 ```
 
@@ -33,20 +41,24 @@ backend/
   main.py             FastAPI server, job queue, polling endpoints, static + media serving
   workers/
     crop_worker.py    MediaPipe FaceMesh face + mouth ROI cropper
-    vallr_worker.py   VALLR Stage 1 (phoneme CTC) + Stage 2 (sentence reconstruction)
+    lipread_worker.py Auto-AVSR LRS3 visual CTC (int8 ONNX) — primary sentence-level engine
+    vallr_worker.py   VALLR Stage 1 (phoneme CTC) + Stage 2 (sentence reconstruction) — fallback
     llm_worker.py     Block 3 viseme/homophone post-processor
     asr_worker.py     faster-whisper transcription (audio.wav only)
     tts_worker.py     Chatterbox zero-shot voice cloning (runs in .venv_tts)
-frontend/             static dark-mode SPA (index.html, styles.css, app.js, api.js, waveform.js)
+frontend/             static warm neo-brutalist editorial SPA (index.html, styles.css, app.js, api.js, waveform.js)
 external/VALLR/       clone of https://github.com/MarshallT-99/VALLR (gitignored)
-weights/vallr/        VALLR checkpoint + optional Stage 2 LLM directory (gitignored)
-samples/              lightweight built-in demo clips
+weights/autoavsr/     Auto-AVSR ONNX model + tokens + mean-face reference (gitignored)
+weights/vallr/        VALLR fallback checkpoint + optional Stage 2 LLM directory (gitignored)
+samples/              real built-in speech demo clips (see samples/README.md)
 scripts/
-  download_weights.py       VALLR Google Drive download with bounded timeout
+  download_weights.py       VALLR + Auto-AVSR downloads with bounded timeouts
+  evaluate_clip.py          single-clip accuracy report through the active engine
   gpu_smoke_test.py         full-pipeline smoke test for the GPU PC
   bootstrap_gpu_pc.ps1/.sh  one-command GPU PC setup + verification
 tests/
   test_laptop_safe.py       laptop-safe automated tests (pytest)
+  test_accuracy.py          WER regression tests on the real bundled speech clips
   ui_check.py               optional Playwright headless UI check
 temp/                 per-job artifacts + history.json (gitignored)
 run.bat / run.sh      single-command launcher (http://127.0.0.1:8000)
@@ -79,12 +91,13 @@ py -3.11 -m venv .venv_tts
 .venv_tts\Scripts\python.exe -m pip install --upgrade pip
 .venv_tts\Scripts\python.exe -m pip install -r requirements-tts.txt
 
-# 4. Config + weights (bounded download; failures are written to MANUAL_NEXT_STEPS.md)
+# 4. Config + weights (downloads Auto-AVSR ONNX ~194 MB + VALLR fallback + tokens; bounded timeouts;
+#    failures are written to MANUAL_NEXT_STEPS.md)
 copy .env.example .env
-.venv\Scripts\python.exe scripts\download_weights.py --timeout 180
+.venv\Scripts\python.exe scripts\download_weights.py --timeout 600
 
-# 5. Verify
-.venv\Scripts\python.exe -m pytest tests\test_laptop_safe.py -v
+# 5. Verify (laptop-safe suite + accuracy regression on the real speech samples)
+.venv\Scripts\python.exe -m pytest tests\test_laptop_safe.py tests\test_accuracy.py -v
 
 # 6. Run
 run.bat
@@ -110,7 +123,8 @@ Linux / WSL2 equivalents use `.venv/bin/python` and `run.sh`.
 
 The hardware profile is auto-detected (`torch.cuda.is_available()`) or can be forced with
 `VALLR_HW_MODE` / the top-bar toggle. GPU_FULL mode:
-- VALLR / Whisper / LLM workers run on CUDA
+- VALLR / Whisper workers run on CUDA; Auto-AVSR ONNX uses CUDAExecutionProvider when
+  `onnxruntime-gpu` is installed (otherwise CPU, still fast)
 - faster-whisper uses `small.en` + `float16` (falls back to CPU/int8)
 - Chatterbox uses `ChatterboxTurboTTS.from_pretrained(device="cuda")` (350M Turbo)
 
@@ -127,10 +141,38 @@ bash scripts/bootstrap_gpu_pc.sh
 ```
 
 The bootstrap installs CUDA PyTorch 2.4.1 (`cu121`, fallback `cu124`), both venvs, clones VALLR,
-downloads weights, verifies CUDA, and runs `scripts/gpu_smoke_test.py` (full pipeline on a sample
-clip). Start the app afterwards with `run.bat` / `./run.sh`.
+downloads Auto-AVSR + VALLR weights, verifies CUDA, and runs `scripts/gpu_smoke_test.py` (full
+pipeline on a sample clip). Start the app afterwards with `run.bat` / `./run.sh`.
 
-## VALLR Stage 1 / Stage 2 wiring details
+## Auto-AVSR visual engine (primary)
+
+- **Model:** Auto-AVSR `LRS3_V_WER19.1` visual-only encoder + CTC head, int8 ONNX export
+  (`eschmechel/auto-avsr-lrs3-vsr-int8-onnx`, 194 MB). License: LRS3/TED research-only,
+  non-commercial. CPU inference on the 16 GB laptop is ~3–6 s for a 3–8 s clip.
+- **Input pipeline** (matches `mpc001/auto_avsr preparation/detectors/mediapipe`): 25 fps frames →
+  MediaPipe BlazeFace 4 keypoints (right eye, left eye, nose tip, mouth centre) → linear
+  interpolation for missed frames → ±6-frame smoothing → `cv2.estimateAffinePartial2D` similarity
+  transform onto the `20words_mean_face.npy` reference (256×256) → 96×96 mouth patch centred on
+  the mouth keypoint → grayscale → centre-crop 88×88 → normalize `(x/255 − 0.421)/0.165`.
+- **Tensor:** float32 `[1, 1, T, 88, 88]`, T ≤ 500 frames (clips >20 s are chunked with overlap).
+- **Output:** `log_probs [T, 5049]` → greedy CTC collapse (blank 0, `<eos>` last) → SentencePiece
+  text. Block 1 phonemes are derived from the recognised words via CMUdict (`pronouncing`).
+- **Engine selection:** `VALLR_VISUAL_ENGINE=auto` (default) uses Auto-AVSR when
+  `weights/autoavsr/{lipread_ctc.int8.onnx, tokens.json, 20words_mean_face.npy}` exist, otherwise
+  falls back to the VALLR checkpoint. `VALLR_VISUAL_ENGINE=vallr` forces the legacy path.
+
+### Measured accuracy (bundled frontal clips, full pipeline, CPU laptop)
+
+| Sample | WER | Match status |
+|---|---|---|
+| `sample_families_challenges.mp4` | 0.0% | PERFECT MATCH |
+| `sample_good_news.mp4` | 3.7% | HIGH ACCURACY |
+| `sample_thanksgiving.mp4` | 0.0% | PERFECT MATCH |
+
+Accuracy depends heavily on frontal framing and steady 25 fps (the model was trained on LRS3-style
+frontal crops). Side-facing speakers and extreme head motion degrade results.
+
+## VALLR Stage 1 / Stage 2 wiring details (legacy fallback)
 
 **Stage 1 (official checkpoint, verified against the downloaded `vallr_pretrained.pth`, 696 MB):**
 - Architecture: `Models/VALLR.py` — `VideoMAEModel` (default config) → temporal Conv1d
@@ -164,10 +206,12 @@ clip). Start the app afterwards with `run.bat` / `./run.sh`.
 - **Strict visual-only guarantee:** every clip is normalized (`fps=25`, `yuv420p`, H.264, `-an`)
   and re-muxed with `-c:v copy -an`; `ffprobe -v error -select_streams a -show_entries
   stream=codec_type -of csv=p=0 silent.mp4` must print an empty string (`0` audio streams). Only
-  `silent.mp4` is passed to `crop_worker.py` / `vallr_worker.py`. The proof is returned in the API
-  and shown as the live `AUDIO STRIPPED FOR VALLR INFERENCE (0 Audio Streams)` badge and footer.
-- **Mouth ROI & telemetry:** MediaPipe FaceMesh crops both `face_crop.mp4` (VALLR input) and
-  `mouth_roi.mp4` (preview), with graceful center-crop fallback and no-face frame counting.
+  `silent.mp4` is passed to `crop_worker.py` / `lipread_worker.py` / `vallr_worker.py`. The proof
+  is returned in the API and shown as the live `AUDIO STRIPPED FOR VALLR INFERENCE (0 Audio
+  Streams)` badge and footer.
+- **Mouth ROI & telemetry:** MediaPipe FaceMesh crops both `face_crop.mp4` (VALLR fallback input)
+  and `mouth_roi.mp4` (preview), with graceful center-crop fallback and no-face frame counting.
+  Auto-AVSR performs its own BlazeFace mouth-crop alignment inside `lipread_worker.py`.
 - **3-stage decode cards:** Block 1 phonemes (chips + confidence bar + frame count), Block 2 raw
   sentence, Block 3 refined sentence + change chips.
 - **Ground-truth evaluation:** Whisper transcript of `audio.wav` vs Block 3 output with word-level
@@ -178,14 +222,15 @@ clip). Start the app afterwards with `run.bat` / `./run.sh`.
   and WAV download.
 - **Live telemetry stepper:** 5 stages with spinners/checkmarks and per-stage latency, total
   latency, device and RAM readout, hardware profile toggle with actual CUDA availability.
-- **Sample clips + history:** built-in clips in `samples/` (drop real speaker clips there and they
-  appear automatically) and a history drawer persisted to `temp/history.json`.
+- **Sample clips + history:** 3 real frontal speech clips + 1 silent clip in `samples/` (see
+  `samples/README.md`; drop more `.mp4/.mov/.webm` clips there and they appear automatically) and
+  a history drawer persisted to `temp/history.json`.
 
 ## API summary
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/health` | hardware profile, CUDA, assets (VALLR weights, Stage 2, `.venv_tts`, FFmpeg, faster-whisper, LLM backends) |
+| GET | `/api/health` | hardware profile, CUDA, `assets.visual_engine`, assets (Auto-AVSR, VALLR weights, Stage 2, `.venv_tts`, FFmpeg, faster-whisper, LLM backends) |
 | GET | `/api/samples` | list sample clips in `./samples` |
 | POST | `/api/process` | multipart (`video` or `sample_id`, optional `ref_voice`, `voice_source`, `hw_mode`) → job_id |
 | GET | `/api/jobs/{job_id}` | job state, stages, blocks, evaluation, media URLs |
@@ -201,13 +246,15 @@ model inference`). The real `/api/process` pipeline never uses fixture data.
 ## Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests\test_laptop_safe.py -v
+.venv\Scripts\python.exe -m pytest tests\test_laptop_safe.py tests\test_accuracy.py -v
 ```
 
-Covers FFmpeg normalization + strict `-an` proof, silent-input handling, WER/CER/diff metrics,
-crop worker (MediaPipe), LLM fallback worker, TTS worker safety, FastAPI health/frontend/fixture,
-and a real job submission that verifies structured missing-weights responses and no absolute-path
-leaks.
+`test_laptop_safe.py` covers FFmpeg normalization + strict `-an` proof, silent-input handling,
+WER/CER/diff metrics, crop worker (MediaPipe), Auto-AVSR worker on a real clip, LLM fallback
+worker, TTS worker safety, FastAPI health/frontend/fixture, and a real job submission that
+verifies structured missing-weights responses and no absolute-path leaks.
+`test_accuracy.py` runs the full pipeline on the 3 real speech samples and asserts WER ≤ 15% and
+HIGH ACCURACY / PERFECT MATCH status (currently 0.0%, 3.7%, 0.0%).
 
 Optional headless UI check (needs Playwright + Chrome/Edge):
 
@@ -220,10 +267,10 @@ python tests\ui_check.py
 
 ## Notes / tips
 
-- The bundled sample clips are synthetic audio/video test patterns (plus one silent clip) to
-  exercise the pipeline and UI without shipping a real person's video. For a live presentation,
-  record a webcam clip or drop real speaker clips into `./samples/` (`.mp4/.mov/.webm`) — they are
-  listed automatically and become one-click sample buttons.
+- The bundled sample clips are real frontal speech clips cut from public-domain White House
+  Weekly Address videos on Wikimedia Commons (plus one silent copy); see `samples/README.md`. For
+  a live presentation, record a webcam clip or drop more frontal speaker clips into `./samples/`
+  (`.mp4/.mov/.webm`) — they are listed automatically and become one-click sample buttons.
 - Ollama is optional: Block 3 auto-probes `http://localhost:11434/api/tags` (2s timeout) and uses
   `OLLAMA_MODEL` if reachable; otherwise it falls back to the tagged `fallback_rule_cleaner`.
 - Set `LLM_API_KEY` + `LLM_API_BASE` in `.env` to use any OpenAI-compatible endpoint.
