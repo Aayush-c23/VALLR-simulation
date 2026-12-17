@@ -213,7 +213,13 @@ frontal crops). Side-facing speakers and extreme head motion degrade results.
   and `mouth_roi.mp4` (preview), with graceful center-crop fallback and no-face frame counting.
   Auto-AVSR performs its own BlazeFace mouth-crop alignment inside `lipread_worker.py`.
 - **3-stage decode cards:** Block 1 phonemes (chips + confidence bar + frame count), Block 2 raw
-  sentence, Block 3 refined sentence + change chips.
+  sentence, Block 3 refined sentence + change chips. Block 3 is evidence-aware: the clip worker
+  supplies CTC beam n-best alternatives, raw tokens and low-confidence words to the LLM prompt,
+  which is tuned for context-based homophone/viseme fixes (e.g. `I AM EATING HOST` → `I am eating
+  oats.`) with a minimal-edit guard. A Groq/OpenAI-compatible key in `.env` enables it; otherwise
+  the rule cleaner runs.
+- **Measured end-to-end:** all three bundled Obama speech clips score **0.0% WER / PERFECT
+  MATCH** with the LLM enabled (good-news clip was 3.7% before the LLM recovered a dropped "and").
 - **Ground-truth evaluation:** Whisper transcript of `audio.wav` vs Block 3 output with word-level
   diff highlighting, WER %, CER % and match status badge. Silent inputs report `SILENT INPUT`.
 - **Voice recreation A/B panel:** custom canvas/Web Audio waveform players for original reference

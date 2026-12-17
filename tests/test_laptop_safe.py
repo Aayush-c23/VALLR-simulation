@@ -136,6 +136,11 @@ def test_crop_worker_on_short_clip(tmp_video_dir):
 
 def test_llm_fallback_worker(tmp_video_dir):
     out = tmp_video_dir / "llm_result.json"
+    # Hermetic: force every remote/local LLM backend off so this exercises the rule cleaner.
+    env = config.worker_env("LAPTOP_CPU")
+    env["LLM_API_KEY"] = ""
+    env["LLM_API_BASE"] = ""
+    env["OLLAMA_HOST"] = "http://127.0.0.1:9"
     proc = subprocess.run(
         [
             str(config.MAIN_PYTHON),
@@ -150,13 +155,49 @@ def test_llm_fallback_worker(tmp_video_dir):
         capture_output=True,
         text=True,
         timeout=120,
-        env=config.worker_env("LAPTOP_CPU"),
+        env=env,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     res = json.loads(out.read_text(encoding="utf-8"))
     assert res["status"] == "ok"
     assert res["refined"]
-    assert res["backend"]
+    assert res["backend"] == "fallback_rule_cleaner"
+    assert "attempt_notes" in res
+
+
+def test_llm_prompt_evidence_and_minimal_edit_guard():
+    if str(config.WORKERS_DIR) not in sys.path:
+        sys.path.insert(0, str(config.WORKERS_DIR))
+    import llm_worker
+
+    prompt = llm_worker._build_user_prompt(
+        "HH OW S T",
+        "I AM EATING HOST",
+        {
+            "nbest": ["I AM EATING OATS", "I AM EATING MOST"],
+            "low_confidence_words": [{"word": "HOST", "confidence": 0.55}],
+            "raw_tokens": ["▁I", "▁AM", "▁EATING", "▁HOST"],
+        },
+    )
+    assert "DRAFT SENTENCE" in prompt
+    assert "I AM EATING OATS" in prompt
+    assert "HOST (0.55)" in prompt
+    assert "RAW CTC TOKEN STREAM" in prompt
+
+    ok, _ = llm_worker._guard_minimal_edits("I am eating host", "I am eating oats.")
+    assert ok
+    parsed = llm_worker._normalize_llm_result({"refined": "I am eating oats."}, "I AM EATING HOST")
+    assert parsed is not None and parsed[0] == "I am eating oats."
+
+    bad, _reason = llm_worker._guard_minimal_edits(
+        "I am eating host",
+        "The weather is nice today and we should go outside for a long walk in the park.",
+    )
+    assert not bad
+    assert llm_worker._normalize_llm_result(
+        {"refined": "The weather is nice today and we should go outside for a long walk in the park."},
+        "I AM EATING HOST",
+    ) is None
 
 
 def test_tts_worker_graceful_short_reference(tmp_video_dir):
@@ -360,3 +401,7 @@ def test_autoavsr_worker_real_clip(tmp_path):
     assert "FAMILIES" in res["text"] or "CHALLENGES" in res["text"]
     assert len(res["phonemes"]) > 10
     assert res["confidence"] > 0.3
+    assert isinstance(res.get("nbest"), list)
+    assert isinstance(res.get("raw_tokens"), list) and res["raw_tokens"]
+    assert isinstance(res.get("word_confidences"), list) and res["word_confidences"]
+    assert isinstance(res.get("low_confidence_words"), list)

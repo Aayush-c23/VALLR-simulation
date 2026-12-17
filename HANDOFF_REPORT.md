@@ -38,6 +38,23 @@ silent copy (`sample_silent.mp4`).
 a live speech sample job with **3.7% WER / HIGH ACCURACY**; zero console/page errors and 0 px
 overflow at 390 px. Screenshot: `temp/ui_preview_live_speech.png`.
 
+### Block 3 LLM upgrade (evidence-aware homophone correction)
+
+- `lipread_worker.py` now also returns CTC beam-search `nbest` alternatives (prefix beam search,
+  beam 5, top-12 tokens/frame — adds only ~0.4 s to stage 2), the raw CTC token stream, full
+  per-word confidences and `low_confidence_words` (< 0.80).
+- `pipeline.py` writes these to `llm_context.json` and passes `--context` to `llm_worker.py`, and
+  exposes `block2.alternatives`, `block2.low_confidence_words`, and `llm_detail.attempt_notes`.
+- `llm_worker.py` has a rewritten system prompt focused on context-based viseme/homophone repairs
+  with minimal edits (e.g. `I AM EATING HOST` → `I am eating oats.`), sends a browser User-Agent so
+  Groq/Cloudflare accepts the request, keeps the draft anchor in the prompt, and enforces a
+  minimal-edit guard (rejects LLM output that changes too many words). LLM failures are now
+  reported in the note/`attempt_notes` instead of silently falling back.
+- Verified with Groq `openai/gpt-oss-120b`: the `I AM EATING HOST` test case returns
+  `I am eating oats.` in ~1.1 s, and all three bundled Obama clips score **0.0% WER / PERFECT
+  MATCH** (good-news clip improved from 3.7% because the LLM recovered the missing "and").
+- Note: `.env` (holding the Groq key) is gitignored; `.env.example` documents the Groq settings.
+
 **Notes:** Auto-AVSR inherits LRS3/TED research-only, non-commercial terms. Accuracy depends on
 frontal framing, steady 25 fps and minimal head motion. The legacy VALLR weights remain on disk
 and wired as fallback; its Stage 2 LLM remains optional/legacy.

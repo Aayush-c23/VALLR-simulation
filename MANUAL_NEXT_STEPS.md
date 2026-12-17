@@ -132,17 +132,31 @@ Without a Stage 2 checkpoint, the legacy VALLR path uses the deterministic CMUdi
   .venv/Scripts/python.exe scripts/download_weights.py --prefetch-whisper
   ```
 
-## 5. Block 3 LLM post-processor — running on the rule-based fallback
+## 5. Block 3 LLM post-processor — OpenAI-compatible API (e.g. Groq) with rule-based fallback
 
-- No `LLM_API_KEY` / Ollama / GPU LLM is configured, so Block 3 uses the tagged
-  `fallback_rule_cleaner` (sentence casing, contractions, articles, punctuation, proper-noun
-  casing, real diff chips). It already turns the Auto-AVSR transcript into a clean sentence.
-- To enable a real LLM backend (auto-cascading, no code changes):
-  1. OpenAI-compatible API: set `LLM_API_KEY`, `LLM_API_BASE`, `LLM_MODEL` in `.env`.
-  2. Local Ollama: install Ollama and `ollama pull qwen2.5:3b` (or set `OLLAMA_MODEL`); the worker
-     probes `http://localhost:11434/api/tags` with a 2 s timeout.
-  3. Local Hugging Face transformers: available only in `GPU_FULL` mode unless
-     `ALLOW_CPU_HF_LLM=true`; set `HF_LLM_MODEL` (default `Qwen/Qwen2.5-3B-Instruct`).
+- Block 3 is evidence-aware: the clip worker now emits greedy CTC text plus `nbest` beam-search
+  alternatives, the raw CTC token stream, and per-word confidences (`low_confidence_words`), and
+  `llm_worker.py` passes that evidence to the LLM. The prompt targets viseme/homophone corrections
+  (e.g. `I AM EATING HOST` → `I am eating oats.`) while requiring minimal edits; a guard rejects
+  outputs that change too many words.
+- To enable an OpenAI-compatible API (e.g. Groq), set in `.env` and restart:
+  ```
+  LLM_API_KEY=<your key>
+  LLM_API_BASE=https://api.groq.com/openai/v1
+  LLM_MODEL=openai/gpt-oss-120b
+  ```
+  (check `GET {LLM_API_BASE}/models` for models your key can access; `openai/gpt-oss-20b` is faster).
+  The worker sends a browser User-Agent because Groq/Cloudflare rejects Python's default UA.
+  Failed LLM attempts are reported in `llm_detail.attempt_notes` and the Block 3 note.
+- Local Ollama: install Ollama and `ollama pull qwen2.5:3b` (or set `OLLAMA_MODEL`); the worker
+  probes `http://localhost:11434/api/tags` with a 2 s timeout.
+- Local Hugging Face transformers: available only in `GPU_FULL` mode unless
+  `ALLOW_CPU_HF_LLM=true`; set `HF_LLM_MODEL` (default `Qwen/Qwen2.5-3B-Instruct`).
+- Without any reachable LLM backend, `fallback_rule_cleaner` still does casing, contractions,
+  articles, punctuation and proper-noun casing.
+- Measured with Groq `openai/gpt-oss-120b` on the bundled Obama clips: all three now score
+  **0.0% WER / PERFECT MATCH** (the LLM also recovered a missing "and" that the visual model
+  dropped), ~2–3.3 s per call.
 
 ## 6. GPU PC handoff checklist
 
